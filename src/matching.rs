@@ -89,6 +89,11 @@ pub(super) fn match_paths(
     let targets = paths
         .iter()
         .map(|path| {
+            // `newdir/` names a directory even before it exists.
+            let names_dir = path
+                .as_os_str()
+                .to_string_lossy()
+                .ends_with(std::path::is_separator);
             let path = resolve_path(path)?;
             if !path.starts_with(&root) {
                 return Err(Error::InvalidInput(format!(
@@ -97,19 +102,26 @@ pub(super) fn match_paths(
                 )));
             }
             Ok(Target {
-                is_dir: path.is_dir(),
+                is_dir: names_dir || path.is_dir(),
                 path,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let home = scopes.home.map(resolve_path).transpose()?;
-
     let mut found = Found::default();
+    let home = match scopes.home.map(resolve_path).transpose() {
+        Ok(home) => home,
+        Err(err) => {
+            if scopes.user {
+                found.warnings.push(format!("user-level rules: {err}"));
+            }
+            None
+        }
+    };
     if let Some(home) = home.as_deref().filter(|_| scopes.user) {
         // User-level patterns are relative to the discovery root, as Claude
         // Code resolves `~/.claude/rules/` against the working directory.
         let all_targets: Vec<_> = targets.iter().collect();
-        found.scan(&home.join(".agents/rules"), &root, 0, &all_targets);
+        found.scan(&home.join(".agents/rules"), &root, 0, 0, &all_targets);
     }
 
     // Each rule directory is read once, for every target it is an ancestor of.
@@ -135,19 +147,22 @@ pub(super) fn match_paths(
     for (scope, scoped_targets) in project_scopes {
         // Deeper scopes are closer to the working directory. User-level rules
         // (proximity 0) come before every project scope.
-        let proximity = 1 + scope.components().count();
+        let depth = scope.components().count();
+        // Negative for ancestors, positive for descendants.
+        let offset = depth as isize - root.components().count() as isize;
         found.scan(
             &scope.join(".agents/rules"),
             &scope,
-            proximity,
+            offset,
+            1 + depth,
             &scoped_targets,
         );
     }
 
-    let mut ordered: Vec<_> = found.matched.into_iter().collect();
-    ordered.sort_by(|(a_path, a), (b_path, b)| a.cmp(b).then_with(|| a_path.cmp(b_path)));
+    let mut ordered: Vec<_> = found.matched.into_values().collect();
+    ordered.sort();
     Ok(Matches {
-        rules: ordered.into_iter().map(|(path, _)| path).collect(),
+        rules: ordered.into_iter().map(|(_, path)| path).collect(),
         warnings: found.warnings,
     })
 }
@@ -195,13 +210,25 @@ fn path_error(path: &Path, err: impl std::fmt::Display) -> Error {
 /// Matched rules and warnings, accumulated across scopes.
 #[derive(Default)]
 struct Found {
-    matched: BTreeMap<PathBuf, Precedence>,
+    /// Keyed by canonical path, so a rule reached through several symlinks is
+    /// listed once, under the path with the highest precedence.
+    matched: BTreeMap<PathBuf, (Precedence, PathBuf)>,
     warnings: Vec<String>,
 }
 
 impl Found {
     /// Match every rule in one rule directory against the targets in its scope.
-    fn scan(&mut self, rules_dir: &Path, scope: &Path, proximity: usize, targets: &[&Target]) {
+    ///
+    /// `offset` is the scope's depth relative to the discovery root, so that
+    /// specificity is measured from the root whichever scope a rule is in.
+    fn scan(
+        &mut self,
+        rules_dir: &Path,
+        scope: &Path,
+        offset: isize,
+        proximity: usize,
+        targets: &[&Target],
+    ) {
         let mut files = Vec::new();
         self.collect_rule_files(rules_dir, &mut HashSet::new(), &mut files);
         files.sort();
@@ -213,16 +240,23 @@ impl Found {
                     continue;
                 }
             };
-            let Some(specificity) = rule.specificity(scope, targets) else {
+            let Some(depth) = rule.literal_depth(scope, targets) else {
                 continue;
             };
+            // Clamp at zero: no rule is less specific than one covering the
+            // whole project, so user-level rules still sort first.
+            let specificity = (offset + depth as isize).max(0) as usize;
             let precedence = Precedence {
                 priority: rule.priority,
                 specificity,
                 proximity,
             };
-            let entry = self.matched.entry(path).or_insert(precedence);
-            *entry = (*entry).max(precedence);
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let candidate = (precedence, path);
+            let entry = self.matched.entry(key).or_insert_with(|| candidate.clone());
+            if candidate > *entry {
+                *entry = candidate;
+            }
         }
     }
 
@@ -274,7 +308,13 @@ impl Found {
 /// have no activation.
 enum Activation {
     Always,
-    Auto(Gitignore),
+    Auto {
+        /// All patterns, which decide whether the rule applies.
+        globs: Gitignore,
+        /// Each positive pattern on its own, with its literal depth, to find
+        /// the most specific pattern that matches.
+        positives: Vec<(Gitignore, usize)>,
+    },
 }
 
 /// A validated rule file, reduced to what matching needs.
@@ -310,20 +350,29 @@ impl Rule {
         let frontmatter = parse_rule(&content)
             .map_err(|err| describe(path, err))?
             .frontmatter;
-        let mut builder = GitignoreBuilder::new(".");
-        builder.allow_unclosed_class(false);
-        for pattern in frontmatter
+        let patterns: Vec<&str> = frontmatter
             .get("paths")
             .and_then(|v| v.as_array())
             .into_iter()
             .flatten()
-        {
-            let pattern = pattern.as_str().expect("validated by embedded schema");
-            builder
-                .add_line(Some(path.to_path_buf()), pattern)
-                .map_err(|err| describe(path, err))?;
-        }
-        let globs = builder.build().map_err(|err| describe(path, err))?;
+            .map(|pattern| pattern.as_str().expect("validated by embedded schema"))
+            .collect();
+        let compile = |patterns: &[&str]| {
+            let mut builder = GitignoreBuilder::new(".");
+            builder.allow_unclosed_class(false);
+            for pattern in patterns {
+                builder
+                    .add_line(Some(path.to_path_buf()), pattern)
+                    .map_err(|err| describe(path, err))?;
+            }
+            builder.build().map_err(|err| describe(path, err))
+        };
+        let globs = compile(&patterns)?;
+        let positives = patterns
+            .iter()
+            .filter(|pattern| !pattern.starts_with('!'))
+            .map(|pattern| Ok((compile(&[pattern])?, literal_depth(pattern))))
+            .collect::<Result<Vec<_>, String>>()?;
 
         let discovery = frontmatter
             .get("discovery")
@@ -336,12 +385,13 @@ impl Rule {
         let activation = match trigger {
             _ if discovery => None,
             "always" => Some(Activation::Always),
-            "auto" => Some(Activation::Auto(globs)),
+            "auto" => Some(Activation::Auto { globs, positives }),
             _ => None,
         };
+        // The schema's "integer" also admits whole floats such as `5.0`.
         let priority = frontmatter
             .get("priority")
-            .and_then(|v| v.as_i64())
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
             .unwrap_or(0);
         Ok(Self {
             activation,
@@ -349,35 +399,38 @@ impl Rule {
         })
     }
 
-    /// The specificity with which this rule applies to any of the targets in
-    /// its scope, or `None` when it applies to none of them.
-    fn specificity(&self, scope: &Path, targets: &[&Target]) -> Option<usize> {
+    /// The literal depth, relative to the rule's scope, of the most specific
+    /// pattern selecting any of the targets, or `None` when the rule applies
+    /// to none of them. Always rules cover the whole scope: depth 0.
+    fn literal_depth(&self, scope: &Path, targets: &[&Target]) -> Option<usize> {
         match self.activation.as_ref()? {
             Activation::Always => Some(0),
-            Activation::Auto(globs) => targets
+            Activation::Auto { globs, positives } => targets
                 .iter()
                 .filter_map(|target| {
                     let relative = target
                         .path
                         .strip_prefix(scope)
                         .expect("target is within scope");
-                    target_specificity(globs, relative, target.is_dir)
+                    // A directory target is matched as a file inside it, so
+                    // only patterns covering the directory apply; its
+                    // contents are never read.
+                    let file = if target.is_dir {
+                        relative.join(DIRECTORY_PROBE)
+                    } else {
+                        relative.to_path_buf()
+                    };
+                    applies(globs, &file).then(|| {
+                        positives
+                            .iter()
+                            .filter(|(glob, _)| applies(glob, &file))
+                            .map(|(_, depth)| *depth)
+                            .max()
+                            .unwrap_or(0)
+                    })
                 })
                 .max(),
         }
-    }
-}
-
-// Returns the specificity of the pattern that selects the target, or `None`
-// when the rule does not apply to it.
-//
-// A directory target is matched as a file inside it, so only patterns that
-// cover the whole directory apply; its contents are never read.
-fn target_specificity(globs: &Gitignore, relative: &Path, is_dir: bool) -> Option<usize> {
-    if is_dir {
-        decide(globs, &relative.join(DIRECTORY_PROBE))
-    } else {
-        decide(globs, relative)
     }
 }
 
@@ -387,19 +440,19 @@ fn target_specificity(globs: &Gitignore, relative: &Path, is_dir: bool) -> Optio
 // differs from Git, where an excluded directory cannot be re-included, but
 // matches the spec's intent that rules apply to the files their patterns
 // select.
-fn decide(globs: &Gitignore, file: &Path) -> Option<usize> {
+fn applies(globs: &Gitignore, file: &Path) -> bool {
     for candidate in file.ancestors() {
         if candidate.as_os_str().is_empty() {
             break;
         }
         // Everything above the file itself is a directory.
         match globs.matched(candidate, candidate != file) {
-            Match::Ignore(glob) => return Some(literal_depth(glob.original())),
-            Match::Whitelist(_) => return None,
+            Match::Ignore(_) => return true,
+            Match::Whitelist(_) => return false,
             Match::None => {}
         }
     }
-    None
+    false
 }
 
 // RFC: "more specific path wins (`src/api/auth/**` beats `src/**`)". Measure

@@ -92,22 +92,30 @@ and ancestors above it, stopping before the filesystem root. Your home
 directory is never read as an ancestor, a descendant or the root (see
 `--no-user`).
 Markdown files are read recursively inside each rule directory, following
-symlinked folders. Nothing else in the project is traversed. New file paths
-are supported. Targets must be within the discovery root.
+symlinked folders. Nothing else in the project is traversed. New paths are
+supported; end a new directory with `/` (`newdir/`). Targets must be within
+the discovery root.
 
 Rules with `trigger: always` (including missing triggers) apply within
 their scope. Rules with `trigger: auto` apply on Gitignore-style path
 matches relative to their owning directory, or relative to the discovery
-root for user-level rules. The closest decision wins: `!src/gen/**` excludes
-files that `src/**` includes. A directory target matches only patterns that
-cover the whole directory (`src/`, `src/**`), and its contents are never read.
+root for user-level rules, so user-level path rules only match reliably when
+the root is your project root (see Agent integration). The closest decision
+wins: `!src/gen/**` excludes files that `src/**` includes. A directory target
+matches the patterns that match any file directly inside it (`src/`,
+`src/**`, `src/*`); its contents are never read, so negations below it, such
+as `!src/gen/**`, are not taken into account.
 Manual rules and discovery drafts are excluded; keywords are not evaluated.
 
-Results are deduplicated, one absolute rule path per line on stdout,
-ordered from lowest to highest precedence per the spec's conflict rules:
-`priority`, then the more specific path, then closeness to the target, with
-user-level rules first. When rules conflict, the last one wins. No matches is
-successful with empty stdout. A rule that cannot be read, fails linting or
+Results are deduplicated (a rule reached through several symlinks is listed
+once), one absolute rule path per line on stdout, ordered from lowest to
+highest precedence per the spec's conflict rules: `priority`, then the more
+specific path, then closeness to the target, with user-level rules first.
+Specificity counts the literal leading path segments of the most specific
+matching pattern, measured from the root wherever the rule lives: `src/**`
+at the root and `**` in `src/.agents/rules/` are equally specific. When
+rules conflict, the last one wins. No matches is successful with empty
+stdout. A rule that cannot be read, fails linting or
 has an invalid pattern is skipped with a `warning:` line on stderr, so one
 broken file (for example in an ancestor directory) does not hide every other
 rule. An invalid root or target fails the command with no output.
@@ -117,11 +125,16 @@ rule. An invalid root or target fails the command with no output.
 Add this instruction to your `AGENTS.md`:
 
 ```markdown
-Before working with any file, run `agent-rules-tool match`
+Before working with any file, run
+`agent-rules-tool match --root <your workspace root>`
 with the relevant file paths. Read and apply the returned
 rule files whose contents are not already in your context.
 If it prints warnings, tell the user which rules were skipped.
 ```
+
+Passing `--root` anchors user-level path rules to the workspace, like Claude
+Code's working directory, so the result does not depend on where the agent's
+shell happens to be.
 
 ### Migrate
 

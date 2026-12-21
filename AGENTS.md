@@ -33,6 +33,9 @@ upstream revision and vendored file manifest.
 
 * Every lint violation carries a `spec_ref` citing the RFC or schema.
 * Use `tracing` (`error!`, `warn!`, `info!`) for diagnostics in the CLI.
+  Tracing writes to stderr, keeping stdout for command output. Exception:
+  `main.rs` prints command failures and `match` warnings with `eprintln!`,
+  so they stay visible when tracing is filtered out (`RUST_LOG=off`).
 * Library APIs accept strings; file I/O is CLI-only.
 * Default lint target: `.agents/rules/`. Default migrate output: `.agents/rules/`.
 * Do not overwrite output files without `--force`.

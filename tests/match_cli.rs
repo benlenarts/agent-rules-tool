@@ -496,3 +496,109 @@ fn closed_stdout_is_not_a_failure() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn specificity_is_measured_from_the_root() {
+    let f = Fixture::new();
+    // Written relative to the ancestor, but it covers the whole project.
+    let ancestor = f.rule(
+        &f.base,
+        "ancestor.md",
+        "---\ntrigger: auto\npaths: [\"project/**\"]\n---\n",
+    );
+    let rust = f.rule(
+        &f.root,
+        "rust.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
+    );
+    let style = f.rule(&f.root, "style.md", "Always");
+    let broad = f.rule(
+        &f.root,
+        "broad.md",
+        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
+    );
+    // Covers only src/api, so it is more specific than `src/**` at the root.
+    let narrow = f.rule(
+        &f.root.join("src/api"),
+        "narrow.md",
+        "---\ntrigger: auto\npaths: [\"**\"]\n---\n",
+    );
+    assert_ordered(
+        f.run(&["src/api/x.rs"]),
+        &[ancestor, rust, style, broad, narrow],
+    );
+}
+
+#[test]
+fn specificity_does_not_depend_on_pattern_order() {
+    let f = Fixture::new();
+    let broad = f.rule(
+        &f.root,
+        "a-broad.md",
+        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
+    );
+    // The most specific matching pattern counts, wherever it is listed.
+    let api = f.rule(
+        &f.root,
+        "b-api.md",
+        "---\ntrigger: auto\npaths: [\"src/api/**\", \"**/*.rs\"]\n---\n",
+    );
+    assert_ordered(f.run(&["src/api/x.rs"]), &[broad, api]);
+}
+
+#[test]
+fn whole_number_float_priority_counts() {
+    let f = Fixture::new();
+    let high = f.rule(&f.root, "a-high.md", "---\npriority: 5.0\n---\n");
+    let low = f.rule(&f.root, "b-low.md", "---\npriority: 1\n---\n");
+    assert_ordered(f.run(&["x.rs"]), &[low, high]);
+}
+
+#[test]
+fn trailing_separator_marks_a_new_directory() {
+    let f = Fixture::new();
+    let directory = f.rule(
+        &f.root,
+        "dir.md",
+        "---\ntrigger: auto\npaths: [\"newdir/\"]\n---\n",
+    );
+    assert_matches(f.run(&["newdir/"]), vec![directory]);
+    assert_matches(f.run(&["newdir"]), vec![]);
+}
+
+#[cfg(unix)]
+#[test]
+fn rules_reached_through_several_links_are_listed_once() {
+    let f = Fixture::new();
+    let shared = f.base.join("shared-rules");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("shared.md"), "Always").unwrap();
+    for scope in [f.root.clone(), f.root.join("src")] {
+        let rules = scope.join(".agents/rules");
+        fs::create_dir_all(&rules).unwrap();
+        std::os::unix::fs::symlink(&shared, rules.join("shared")).unwrap();
+    }
+    let paths = stdout_paths(f.run(&["src/x.rs"]));
+    assert_eq!(paths.len(), 1, "{paths:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unusable_home_is_a_warning_not_a_failure() {
+    let f = Fixture::new();
+    let rule = f.rule(&f.root, "rule.md", "Always");
+    let home = f.base.join("dangling-home");
+    std::os::unix::fs::symlink(f.base.join("missing"), &home).unwrap();
+    let run = |args: &[&str]| {
+        f.command()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["x.rs"]);
+    assert_warning(&output, "dangling-home");
+    assert_matches(output, vec![rule.clone()]);
+    assert_matches(run(&["--no-user", "x.rs"]), vec![rule]);
+}
