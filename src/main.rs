@@ -1,3 +1,5 @@
+mod matching;
+
 use agent_rules_tool::cli::{Cli, Commands, SeverityArg};
 use agent_rules_tool::format::RuleFormat;
 use agent_rules_tool::lint::{exceeds_threshold, lint_directory, lint_string};
@@ -16,15 +18,22 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+    let is_match = matches!(&cli.command, Commands::Match { .. });
+    let subscriber = tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env());
+    if is_match {
+        subscriber.with_writer(std::io::stderr).init();
+    } else {
+        subscriber.init();
+    }
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            error!(error = %err, "command failed");
+            if is_match {
+                eprintln!("{err}");
+            } else {
+                error!(error = %err, "command failed");
+            }
             ExitCode::from(1)
         }
     }
@@ -38,6 +47,12 @@ async fn run(cli: Cli) -> Result<u8, agent_rules_tool::Error> {
             severity,
             report,
         } => run_lint(directory, input_file, severity, report).await,
+        Commands::Match {
+            root,
+            no_global,
+            no_nested,
+            paths,
+        } => matching::run(root.as_deref(), no_global, no_nested, &paths),
         Commands::Migrate {
             from,
             directory,

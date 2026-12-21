@@ -23,6 +23,7 @@ upstream revision and vendored file manifest.
 | `format.rs` | `RuleFormat` enum and auto-detection |
 | `migrate.rs` | Per-tool field mapping and migration validation |
 | `discover.rs` | Known tool directory table |
+| `matching.rs` | CLI-only scoped rule discovery and path matching |
 | `walk.rs` | Recursive rule file discovery |
 | `io.rs` | Safe atomic file writes |
 | `cli.rs` | `clap` CLI definitions |
