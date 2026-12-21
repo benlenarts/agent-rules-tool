@@ -147,12 +147,10 @@ fn directory_targets_are_not_recursive_project_scans() {
     let root = f.rule(&f.root, "always.md", "Always");
     let directory = f.auto(&f.root, "dir.md", &["src/"]);
     let local = f.rule(&f.root.join("src"), "local.md", "Always");
+    // Would match if a directory target's contents were read.
     f.auto(&f.root, "rust.md", &["**/*.rs"]);
-    f.rule(
-        &f.root.join("src/deep"),
-        "invalid.md",
-        "---\ntrigger: invalid\n---\n",
-    );
+    // Would apply if rule directories below a directory target were read.
+    f.rule(&f.root.join("src/deep"), "deep.md", "Always");
     fs::write(f.root.join("src/main.rs"), "").unwrap();
     assert_matches(f.run(&["."]), vec![root.clone()]);
     assert_matches(
@@ -356,6 +354,11 @@ fn broken_rules_are_skipped_with_a_warning() {
         assert_warning(&output, "z-bad.md");
         assert_matches(output, vec![good.clone()]);
     }
+    // A broken rule in an ancestor directory is skipped the same way, so it
+    // cannot hide the rules of every project below it.
+    let ancestor = f.rule(&f.base, "broken.md", "---\ntrigger: unknown\n---\n");
+    let output = f.run(&["."]);
+    assert_warning(&output, &ancestor.display().to_string());
     // Warnings stay visible when tracing is turned off.
     let without_logging = f
         .command()
@@ -364,16 +367,6 @@ fn broken_rules_are_skipped_with_a_warning() {
         .output()
         .unwrap();
     assert_warning(&without_logging, "z-bad.md");
-}
-
-#[test]
-fn broken_ancestor_rule_does_not_break_projects_below_it() {
-    let f = Fixture::new();
-    f.rule(&f.base, "broken.md", "---\ntrigger: unknown\n---\n");
-    let good = f.rule(&f.root, "good.md", "Always");
-    let output = f.run(&["main.rs"]);
-    assert_warning(&output, "broken.md");
-    assert_matches(output, vec![good]);
 }
 
 #[test]
@@ -470,19 +463,23 @@ fn rules_reached_through_several_links_are_listed_once() {
         fs::create_dir_all(&rules).unwrap();
         std::os::unix::fs::symlink(&shared, rules.join("shared")).unwrap();
     }
-    let paths = stdout_paths(f.run(&["src/x.rs"]));
-    assert_eq!(paths.len(), 1, "{paths:?}");
+    // Listed once, through the closer scope, which has the higher precedence.
+    assert_ordered(
+        f.run(&["src/x.rs"]),
+        &[f.root.join("src/.agents/rules/shared/shared.md")],
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn a_rule_found_twice_in_one_scope_is_listed_by_its_shortest_path() {
     let f = Fixture::new();
-    // `z/` sorts after `rule.md`, `a/` before it.
     let rule = f.rule(&f.root, "rule.md", "Always");
     let rules = f.root.join(".agents/rules");
+    // Each link reaches the rule again, as `<link>/rules/rule.md`; `a/` is
+    // found before `rule.md` and `z/` after it.
+    std::os::unix::fs::symlink("..", rules.join("a")).unwrap();
     std::os::unix::fs::symlink("..", rules.join("z")).unwrap();
-    std::os::unix::fs::symlink(".", rules.join("a")).unwrap();
     let output = f.run(&["x.rs"]);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -593,4 +590,48 @@ fn output_paths_are_not_extended_length_paths() {
     for path in paths {
         assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{path:?}");
     }
+}
+
+#[test]
+fn only_markdown_files_are_rules() {
+    let f = Fixture::new();
+    let rule = f.rule(&f.root, "rule.md", "Always");
+    f.rule(&f.root, "notes.txt", "Always");
+    assert_ordered(f.run(&["x.rs"]), &[rule]);
+}
+
+#[test]
+fn specificity_ignores_patterns_that_do_not_match() {
+    let f = Fixture::new();
+    // `src/api/**` does not match `lib/x.rs`, so this rule is only as
+    // specific as `**/*.rs`.
+    let mixed = f.auto(&f.root, "a-mixed.md", &["**/*.rs", "src/api/**"]);
+    let lib = f.auto(&f.root, "b-lib.md", &["lib/**"]);
+    assert_ordered(f.run(&["lib/x.rs"]), &[mixed, lib]);
+}
+
+#[cfg(unix)]
+#[test]
+fn target_below_a_file_is_rejected() {
+    let f = Fixture::new();
+    fs::write(f.root.join("main.rs"), "").unwrap();
+    assert_failure(f.run(&["main.rs/x.rs"]), "main.rs/x.rs");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_errors_other_than_a_closed_pipe_fail() {
+    let f = Fixture::new();
+    f.rule(&f.root, "rule.md", "Always");
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = f.command().arg("x.rs").stdout(full).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("command failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

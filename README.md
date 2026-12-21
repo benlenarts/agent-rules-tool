@@ -114,7 +114,8 @@ Manual rules and discovery drafts are excluded; keywords are not evaluated.
 Results are deduplicated (a rule reached through several symlinks is listed
 once), one absolute rule path per line on stdout, ordered from lowest to
 highest precedence per the spec's conflict rules: `priority`, then the more
-specific path, then closeness to the target, with user-level rules first.
+specific path, then closeness to the target, with user-level rules first;
+remaining ties are ordered by path.
 Specificity counts the literal leading path segments of the most specific
 matching pattern, measured from the root wherever the rule lives: `src/**`
 at the root and `**` in `src/.agents/rules/` are equally specific. When

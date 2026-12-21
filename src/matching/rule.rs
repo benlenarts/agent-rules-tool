@@ -54,14 +54,8 @@ impl Rule {
     /// report for it.
     pub(super) fn load(path: &Path) -> Result<Self, String> {
         let content = fs::read_to_string(path).map_err(|err| describe(path, err))?;
-        let options = LintOptions {
-            filename_hint: path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::to_string),
-            ..Default::default()
-        };
-        let report = lint_string(&content, &options).map_err(|err| describe(path, err))?;
+        let report =
+            lint_string(&content, &LintOptions::default()).map_err(|err| describe(path, err))?;
         let errors = report
             .violations
             .iter()
