@@ -27,6 +27,20 @@ impl Fixture {
         }
     }
 
+    /// Write an auto rule with the given `paths` patterns.
+    fn auto(&self, scope: &Path, name: &str, patterns: &[&str]) -> PathBuf {
+        let paths = patterns
+            .iter()
+            .map(|pattern| format!("{pattern:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.rule(
+            scope,
+            name,
+            &format!("---\ntrigger: auto\npaths: [{paths}]\n---\n"),
+        )
+    }
+
     fn rule(&self, scope: &Path, name: &str, content: &str) -> PathBuf {
         let path = scope.join(".agents/rules").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -104,16 +118,8 @@ fn discovery_scope_flags_and_target_union() {
     let f = Fixture::new();
     let user = f.rule(&f.home, "user.md", "Always");
     let root = f.rule(&f.root, "sub/root.md", "Always");
-    let rust = f.rule(
-        &f.root,
-        "rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
-    let nested = f.rule(
-        &f.root.join("src"),
-        "nested.md",
-        "---\ntrigger: auto\npaths: [\"/main.rs\"]\n---\n",
-    );
+    let rust = f.auto(&f.root, "rust.md", &["**/*.rs"]);
+    let nested = f.auto(&f.root.join("src"), "nested.md", &["/main.rs"]);
     let sibling = f.rule(&f.root.join("other"), "sibling.md", "Always");
     // All paths may be nonexistent; nested patterns are relative to their own scope.
     assert_matches(
@@ -139,17 +145,9 @@ fn discovery_scope_flags_and_target_union() {
 fn directory_targets_are_not_recursive_project_scans() {
     let f = Fixture::new();
     let root = f.rule(&f.root, "always.md", "Always");
-    let directory = f.rule(
-        &f.root,
-        "dir.md",
-        "---\ntrigger: auto\npaths: [\"src/\"]\n---\n",
-    );
+    let directory = f.auto(&f.root, "dir.md", &["src/"]);
     let local = f.rule(&f.root.join("src"), "local.md", "Always");
-    f.rule(
-        &f.root,
-        "rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
+    f.auto(&f.root, "rust.md", &["**/*.rs"]);
     f.rule(
         &f.root.join("src/deep"),
         "invalid.md",
@@ -168,22 +166,10 @@ fn directory_targets_are_not_recursive_project_scans() {
 fn directory_target_matches_patterns_covering_the_whole_directory() {
     let f = Fixture::new();
     fs::create_dir_all(f.root.join("src")).unwrap();
-    let contents = f.rule(
-        &f.root,
-        "contents.md",
-        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
-    );
-    let children = f.rule(
-        &f.root,
-        "children.md",
-        "---\ntrigger: auto\npaths: [\"src/*\"]\n---\n",
-    );
+    let contents = f.auto(&f.root, "contents.md", &["src/**"]);
+    let children = f.auto(&f.root, "children.md", &["src/*"]);
     // Only some files in src are Rust: the rule does not cover the directory.
-    f.rule(
-        &f.root,
-        "rust.md",
-        "---\ntrigger: auto\npaths: [\"src/**/*.rs\"]\n---\n",
-    );
+    f.auto(&f.root, "rust.md", &["src/**/*.rs"]);
     assert_matches(f.run(&["src"]), vec![contents, children]);
 }
 
@@ -217,26 +203,10 @@ fn ignores_manual_discovery_and_keyword_only_rules() {
 #[test]
 fn gitignore_style_patterns() {
     let f = Fixture::new();
-    let basename = f.rule(
-        &f.root,
-        "basename.md",
-        "---\ntrigger: auto\npaths: [\"*.rs\", \"!test.rs\"]\n---\n",
-    );
-    let anchored = f.rule(
-        &f.root,
-        "anchored.md",
-        "---\ntrigger: auto\npaths: [\"/main.rs\"]\n---\n",
-    );
-    let directory = f.rule(
-        &f.root,
-        "dir.md",
-        "---\ntrigger: auto\npaths: [\"generated/\", \"!generated/file.rs\"]\n---\n",
-    );
-    let nested = f.rule(
-        &f.root,
-        "nested.md",
-        "---\ntrigger: auto\npaths: [\"src/**/file?.[rt]s\"]\n---\n",
-    );
+    let basename = f.auto(&f.root, "basename.md", &["*.rs", "!test.rs"]);
+    let anchored = f.auto(&f.root, "anchored.md", &["/main.rs"]);
+    let directory = f.auto(&f.root, "dir.md", &["generated/", "!generated/file.rs"]);
+    let nested = f.auto(&f.root, "nested.md", &["src/**/file?.[rt]s"]);
     assert_matches(f.run(&["main.rs"]), vec![basename.clone(), anchored]);
     assert_matches(f.run(&["src/main.rs"]), vec![basename.clone()]);
     assert_matches(f.run(&["src/test.rs"]), vec![]);
@@ -253,11 +223,7 @@ fn gitignore_style_patterns() {
 #[test]
 fn negation_excludes_files_under_an_included_directory() {
     let f = Fixture::new();
-    let sources = f.rule(
-        &f.root,
-        "sources.md",
-        "---\ntrigger: auto\npaths: [\"src/**\", \"!src/gen/**\"]\n---\n",
-    );
+    let sources = f.auto(&f.root, "sources.md", &["src/**", "!src/gen/**"]);
     assert_matches(f.run(&["src/lib.rs"]), vec![sources]);
     assert_matches(f.run(&["src/gen/out.rs"]), vec![]);
 }
@@ -291,17 +257,9 @@ fn explicit_root_uses_current_directory_for_relative_inputs() {
 fn running_from_a_subdirectory_still_finds_project_rules() {
     let f = Fixture::new();
     let always = f.rule(&f.root, "always.md", "Always");
-    let rust = f.rule(
-        &f.root,
-        "rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
+    let rust = f.auto(&f.root, "rust.md", &["**/*.rs"]);
     // Anchored patterns stay relative to the rule's own directory.
-    f.rule(
-        &f.root,
-        "anchored.md",
-        "---\ntrigger: auto\npaths: [\"/lib.rs\"]\n---\n",
-    );
+    f.auto(&f.root, "anchored.md", &["/lib.rs"]);
     let crate_dir = f.root.join("crates/calc");
     let local = f.rule(&crate_dir, "local.md", "Always");
     let output = f
@@ -316,16 +274,8 @@ fn running_from_a_subdirectory_still_finds_project_rules() {
 #[test]
 fn ancestor_rules_apply_unless_disabled() {
     let f = Fixture::new();
-    let ancestor = f.rule(
-        &f.base,
-        "ancestor.md",
-        "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
-    );
-    f.rule(
-        &f.base,
-        "elsewhere.md",
-        "---\ntrigger: auto\npaths: [\"other/**\"]\n---\n",
-    );
+    let ancestor = f.auto(&f.base, "ancestor.md", &["project/src/**"]);
+    f.auto(&f.base, "elsewhere.md", &["other/**"]);
     assert_matches(f.run(&["src/main.rs"]), vec![ancestor]);
     assert_matches(f.run(&["--no-ancestors", "src/main.rs"]), vec![]);
 }
@@ -335,11 +285,7 @@ fn home_above_root_is_only_controlled_by_no_user() {
     let mut f = Fixture::new();
     // Make the user's home an ancestor of the project.
     f.home = f.base.clone();
-    let user = f.rule(
-        &f.home,
-        "user.md",
-        "---\ntrigger: auto\npaths: [\"/project/lib.rs\"]\n---\n",
-    );
+    let user = f.auto(&f.home, "user.md", &["/project/lib.rs"]);
     assert_matches(f.run(&["lib.rs"]), vec![user.clone()]);
     // Only --no-user controls the home directory, even above the root.
     assert_matches(f.run(&["--no-ancestors", "lib.rs"]), vec![user]);
@@ -362,17 +308,9 @@ fn output_is_ordered_by_precedence() {
     let user = f.rule(&f.home, "user.md", "Always");
     let ancestor = f.rule(&f.base, "ancestor.md", "Always");
     let root_a = f.rule(&f.root, "a-always.md", "Always");
-    let root_b = f.rule(
-        &f.root,
-        "b-rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
+    let root_b = f.auto(&f.root, "b-rust.md", &["**/*.rs"]);
     let nested = f.rule(&f.root.join("src"), "nested.md", "Always");
-    let specific = f.rule(
-        &f.root,
-        "api.md",
-        "---\ntrigger: auto\npaths: [\"src/api/**\"]\n---\n",
-    );
+    let specific = f.auto(&f.root, "api.md", &["src/api/**"]);
     let important = f.rule(
         &f.root,
         "important.md",
@@ -483,28 +421,12 @@ fn closed_stdout_is_not_a_failure() {
 fn specificity_is_measured_from_the_root() {
     let f = Fixture::new();
     // Written relative to the ancestor, but it covers the whole project.
-    let ancestor = f.rule(
-        &f.base,
-        "ancestor.md",
-        "---\ntrigger: auto\npaths: [\"project/**\"]\n---\n",
-    );
-    let rust = f.rule(
-        &f.root,
-        "rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
+    let ancestor = f.auto(&f.base, "ancestor.md", &["project/**"]);
+    let rust = f.auto(&f.root, "rust.md", &["**/*.rs"]);
     let style = f.rule(&f.root, "style.md", "Always");
-    let broad = f.rule(
-        &f.root,
-        "broad.md",
-        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
-    );
+    let broad = f.auto(&f.root, "broad.md", &["src/**"]);
     // Covers only src/api, so it is more specific than `src/**` at the root.
-    let narrow = f.rule(
-        &f.root.join("src/api"),
-        "narrow.md",
-        "---\ntrigger: auto\npaths: [\"**\"]\n---\n",
-    );
+    let narrow = f.auto(&f.root.join("src/api"), "narrow.md", &["**"]);
     assert_ordered(
         f.run(&["src/api/x.rs"]),
         &[ancestor, rust, style, broad, narrow],
@@ -514,17 +436,9 @@ fn specificity_is_measured_from_the_root() {
 #[test]
 fn specificity_does_not_depend_on_pattern_order() {
     let f = Fixture::new();
-    let broad = f.rule(
-        &f.root,
-        "a-broad.md",
-        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
-    );
+    let broad = f.auto(&f.root, "a-broad.md", &["src/**"]);
     // The most specific matching pattern counts, wherever it is listed.
-    let api = f.rule(
-        &f.root,
-        "b-api.md",
-        "---\ntrigger: auto\npaths: [\"src/api/**\", \"**/*.rs\"]\n---\n",
-    );
+    let api = f.auto(&f.root, "b-api.md", &["src/api/**", "**/*.rs"]);
     assert_ordered(f.run(&["src/api/x.rs"]), &[broad, api]);
 }
 
@@ -539,11 +453,7 @@ fn whole_number_float_priority_counts() {
 #[test]
 fn trailing_separator_marks_a_new_directory() {
     let f = Fixture::new();
-    let directory = f.rule(
-        &f.root,
-        "dir.md",
-        "---\ntrigger: auto\npaths: [\"newdir/\"]\n---\n",
-    );
+    let directory = f.auto(&f.root, "dir.md", &["newdir/"]);
     assert_matches(f.run(&["newdir/"]), vec![directory]);
     assert_matches(f.run(&["newdir"]), vec![]);
 }
@@ -600,22 +510,10 @@ fn user_path_rules_are_relative_to_home() {
     let mut f = Fixture::new();
     // Make the user's home an ancestor of the project.
     f.home = f.base.clone();
-    let any_rust = f.rule(
-        &f.home,
-        "any-rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
-    let project_src = f.rule(
-        &f.home,
-        "project-src.md",
-        "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
-    );
+    let any_rust = f.auto(&f.home, "any-rust.md", &["**/*.rs"]);
+    let project_src = f.auto(&f.home, "project-src.md", &["project/src/**"]);
     // Relative to the home directory, not to the discovery root.
-    f.rule(
-        &f.home,
-        "src.md",
-        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
-    );
+    f.auto(&f.home, "src.md", &["src/**"]);
     let expected = vec![any_rust.clone(), project_src];
     assert_matches(f.run(&["src/main.rs"]), expected.clone());
     // The discovery root does not move them.
@@ -629,33 +527,13 @@ fn floating_user_patterns_match_outside_home() {
     let f = Fixture::new();
     // The fixture's home is a sibling of the project.
     let always = f.rule(&f.home, "always.md", "Always");
-    let any_rust = f.rule(
-        &f.home,
-        "any-rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
-    let bare = f.rule(
-        &f.home,
-        "bare.md",
-        "---\ntrigger: auto\npaths: [\"*.rs\"]\n---\n",
-    );
+    let any_rust = f.auto(&f.home, "any-rust.md", &["**/*.rs"]);
+    let bare = f.auto(&f.home, "bare.md", &["*.rs"]);
     // Matched against the absolute path, not the path below the root.
-    let absolute = f.rule(
-        &f.home,
-        "absolute.md",
-        "---\ntrigger: auto\npaths: [\"**/project/src/**\"]\n---\n",
-    );
-    let negated = f.rule(
-        &f.home,
-        "negated.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\", \"!**/gen/**\"]\n---\n",
-    );
+    let absolute = f.auto(&f.home, "absolute.md", &["**/project/src/**"]);
+    let negated = f.auto(&f.home, "negated.md", &["**/*.rs", "!**/gen/**"]);
     // Anchored to the home directory, so it cannot match outside it.
-    f.rule(
-        &f.home,
-        "anchored.md",
-        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
-    );
+    f.auto(&f.home, "anchored.md", &["src/**"]);
     let main = vec![
         always.clone(),
         any_rust.clone(),
@@ -675,8 +553,8 @@ fn floating_user_patterns_match_outside_home() {
 #[test]
 fn anchored_user_patterns_warn() {
     let f = Fixture::new();
-    let patterns = "---\ntrigger: auto\npaths: [\"**/*.rs\", \"!src/gen/**\"]\n---\n";
-    f.rule(&f.root, "project.md", patterns);
+    let patterns = &["**/*.rs", "!src/gen/**"];
+    f.auto(&f.root, "project.md", patterns);
     let output = f.run(&["src/gen/a.rs"]);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -685,7 +563,7 @@ fn anchored_user_patterns_warn() {
     );
     assert_matches(output, vec![]);
 
-    let user = f.rule(&f.home, "user.md", patterns);
+    let user = f.auto(&f.home, "user.md", patterns);
     let output = f.run(&["src/main.rs"]);
     assert_warning(&output, "!src/gen/**");
     // The negation is about ~/src/gen, so the project's generated code matches.
@@ -698,21 +576,9 @@ fn anchored_user_patterns_warn() {
 fn user_specificity_is_measured_from_the_root() {
     let mut f = Fixture::new();
     f.home = f.base.clone();
-    let user = f.rule(
-        &f.home,
-        "user.md",
-        "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
-    );
-    let rust = f.rule(
-        &f.root,
-        "rust.md",
-        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
-    );
-    let api = f.rule(
-        &f.root,
-        "api.md",
-        "---\ntrigger: auto\npaths: [\"src/api/**\"]\n---\n",
-    );
+    let user = f.auto(&f.home, "user.md", &["project/src/**"]);
+    let rust = f.auto(&f.root, "rust.md", &["**/*.rs"]);
+    let api = f.auto(&f.root, "api.md", &["src/api/**"]);
     // `project/src/**` in ~ covers what `src/**` would cover at the root.
     assert_ordered(f.run(&["src/api/a.rs"]), &[rust, user, api]);
 }
