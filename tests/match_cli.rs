@@ -5,6 +5,7 @@ use tempfile::TempDir;
 
 struct Fixture {
     _temp: TempDir,
+    base: PathBuf,
     root: PathBuf,
     home: PathBuf,
 }
@@ -19,6 +20,7 @@ impl Fixture {
         fs::create_dir_all(&home).unwrap();
         Self {
             _temp: temp,
+            base,
             root,
             home,
         }
@@ -45,7 +47,7 @@ impl Fixture {
     }
 }
 
-fn assert_matches(output: Output, mut expected: Vec<PathBuf>) {
+fn stdout_paths(output: Output) -> Vec<PathBuf> {
     assert!(
         output.status.success(),
         "stderr: {}",
@@ -53,12 +55,24 @@ fn assert_matches(output: Output, mut expected: Vec<PathBuf>) {
     );
     // The existing Clap dev dependency enables debug logging on stderr.
     // Stdout, not those diagnostics, is the machine-readable match result.
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Asserts the set of matched rules, ignoring order.
+fn assert_matches(output: Output, mut expected: Vec<PathBuf>) {
+    let mut actual = stdout_paths(output);
+    actual.sort();
     expected.sort();
-    let expected: String = expected
-        .iter()
-        .map(|path| format!("{}\n", path.display()))
-        .collect();
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    assert_eq!(actual, expected);
+}
+
+/// Asserts the exact output order (lowest precedence first).
+fn assert_ordered(output: Output, expected: &[PathBuf]) {
+    assert_eq!(stdout_paths(output), expected);
 }
 
 fn assert_failure(output: Output, diagnostic: &str) {
@@ -140,6 +154,29 @@ fn directory_targets_are_not_recursive_project_scans() {
 }
 
 #[test]
+fn directory_target_matches_patterns_covering_the_whole_directory() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.root.join("src")).unwrap();
+    let contents = f.rule(
+        &f.root,
+        "contents.md",
+        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
+    );
+    let children = f.rule(
+        &f.root,
+        "children.md",
+        "---\ntrigger: auto\npaths: [\"src/*\"]\n---\n",
+    );
+    // Only some files in src are Rust: the rule does not cover the directory.
+    f.rule(
+        &f.root,
+        "rust.md",
+        "---\ntrigger: auto\npaths: [\"src/**/*.rs\"]\n---\n",
+    );
+    assert_matches(f.run(&["src"]), vec![contents, children]);
+}
+
+#[test]
 fn ignores_manual_discovery_and_keyword_only_rules() {
     let f = Fixture::new();
     let implicit = f.rule(&f.root, "implicit.md", "---\ndescription: implicit\n---\n");
@@ -192,11 +229,26 @@ fn gitignore_style_patterns() {
     assert_matches(f.run(&["main.rs"]), vec![basename.clone(), anchored]);
     assert_matches(f.run(&["src/main.rs"]), vec![basename.clone()]);
     assert_matches(f.run(&["src/test.rs"]), vec![]);
+    // A directory pattern covers files inside it...
     assert_matches(
-        f.run(&["generated/file.rs"]),
+        f.run(&["generated/other.rs"]),
         vec![basename.clone(), directory],
     );
+    // ...but a negation of a file inside it still excludes that file.
+    assert_matches(f.run(&["generated/file.rs"]), vec![basename.clone()]);
     assert_matches(f.run(&["src/deep/file1.rs"]), vec![basename, nested]);
+}
+
+#[test]
+fn negation_excludes_files_under_an_included_directory() {
+    let f = Fixture::new();
+    let sources = f.rule(
+        &f.root,
+        "sources.md",
+        "---\ntrigger: auto\npaths: [\"src/**\", \"!src/gen/**\"]\n---\n",
+    );
+    assert_matches(f.run(&["src/lib.rs"]), vec![sources]);
+    assert_matches(f.run(&["src/gen/out.rs"]), vec![]);
 }
 
 #[test]
@@ -222,6 +274,120 @@ fn explicit_root_uses_current_directory_for_relative_inputs() {
     assert_matches(output, vec![rule]);
     assert_failure(f.run(&["../outside.rs"]), "outside discovery root");
     assert_failure(f.run(&["--root", "absent", "."]), "not a directory");
+}
+
+#[test]
+fn running_from_a_subdirectory_still_finds_project_rules() {
+    let f = Fixture::new();
+    let always = f.rule(&f.root, "always.md", "Always");
+    let rust = f.rule(
+        &f.root,
+        "rust.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
+    );
+    // Anchored patterns stay relative to the rule's own directory.
+    f.rule(
+        &f.root,
+        "anchored.md",
+        "---\ntrigger: auto\npaths: [\"/lib.rs\"]\n---\n",
+    );
+    let crate_dir = f.root.join("crates/calc");
+    let local = f.rule(&crate_dir, "local.md", "Always");
+    let output = f
+        .command()
+        .current_dir(&crate_dir)
+        .arg("lib.rs")
+        .output()
+        .unwrap();
+    assert_matches(output, vec![always, rust, local]);
+}
+
+#[test]
+fn ancestor_rules_apply_unless_disabled() {
+    let f = Fixture::new();
+    let ancestor = f.rule(
+        &f.base,
+        "ancestor.md",
+        "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
+    );
+    f.rule(
+        &f.base,
+        "elsewhere.md",
+        "---\ntrigger: auto\npaths: [\"other/**\"]\n---\n",
+    );
+    assert_matches(f.run(&["src/main.rs"]), vec![ancestor]);
+    assert_matches(f.run(&["--no-ancestors", "src/main.rs"]), vec![]);
+}
+
+#[test]
+fn home_is_never_read_as_an_ancestor() {
+    let f = Fixture::new();
+    // Make the user's home an ancestor of the project.
+    let home = f.base.clone();
+    // As a global rule this is relative to the discovery root, so it matches
+    // `lib.rs`; read as an ancestor it would match `project/lib.rs` instead.
+    let global = f.rule(
+        &home,
+        "global.md",
+        "---\ntrigger: auto\npaths: [\"/lib.rs\"]\n---\n",
+    );
+    let run = |args: &[&str]| {
+        f.command()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_matches(run(&["lib.rs"]), vec![global]);
+    assert_matches(run(&["--no-global", "lib.rs"]), vec![]);
+}
+
+#[test]
+fn output_is_ordered_by_precedence() {
+    let f = Fixture::new();
+    let global = f.rule(&f.home, "global.md", "Always");
+    let ancestor = f.rule(&f.base, "ancestor.md", "Always");
+    let root_a = f.rule(&f.root, "a-always.md", "Always");
+    let root_b = f.rule(
+        &f.root,
+        "b-rust.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
+    );
+    let nested = f.rule(&f.root.join("src"), "nested.md", "Always");
+    let specific = f.rule(
+        &f.root,
+        "api.md",
+        "---\ntrigger: auto\npaths: [\"src/api/**\"]\n---\n",
+    );
+    let important = f.rule(
+        &f.root,
+        "important.md",
+        "---\ntrigger: always\npriority: 5\n---\n",
+    );
+    // RFC conflict order: priority, then path specificity, then proximity to
+    // the working directory. The winning rule is printed last.
+    assert_ordered(
+        f.run(&["src/api/handler.rs"]),
+        &[
+            global, ancestor, root_a, root_b, nested, specific, important,
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_rule_directories_are_followed_once() {
+    let f = Fixture::new();
+    let shared = f.base.join("shared-rules");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("shared.md"), "Always").unwrap();
+    // A link back to itself must not loop forever.
+    std::os::unix::fs::symlink(&shared, shared.join("loop")).unwrap();
+    let rules = f.root.join(".agents/rules");
+    fs::create_dir_all(&rules).unwrap();
+    std::os::unix::fs::symlink(&shared, rules.join("shared")).unwrap();
+    assert_matches(f.run(&["main.rs"]), vec![rules.join("shared/shared.md")]);
 }
 
 #[test]
@@ -256,4 +422,30 @@ fn symlink_outside_root_is_rejected() {
     let f = Fixture::new();
     std::os::unix::fs::symlink(&f.home, f.root.join("escape")).unwrap();
     assert_failure(f.run(&["escape/new.rs"]), "outside discovery root");
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_is_not_a_failure() {
+    use std::process::Stdio;
+
+    let f = Fixture::new();
+    for i in 0..200 {
+        f.rule(&f.root, &format!("rule-{i:03}.md"), "Always");
+    }
+    // Close the read end before the command writes, as `| head -0` does.
+    let mut child = f
+        .command()
+        .arg("main.rs")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

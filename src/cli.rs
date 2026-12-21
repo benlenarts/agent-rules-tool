@@ -40,7 +40,7 @@ pub enum Commands {
         report: Option<PathBuf>,
     },
 
-    /// List rules applicable to one or more paths
+    /// List rules applicable to one or more paths, lowest precedence first
     Match {
         /// Discovery root (default: current working directory)
         #[arg(long)]
@@ -53,6 +53,10 @@ pub enum Commands {
         /// Exclude nested project rule directories
         #[arg(long)]
         no_nested: bool,
+
+        /// Exclude rule directories above the discovery root
+        #[arg(long)]
+        no_ancestors: bool,
 
         /// Files or directories to match (need not exist yet)
         #[arg(required = true, num_args = 1..)]

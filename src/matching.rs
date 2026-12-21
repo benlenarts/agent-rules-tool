@@ -1,12 +1,36 @@
 //! Discover and match scoped rules for the CLI without traversing the project.
+//!
+//! Rule directories are found by walking up from each target, the way Claude
+//! Code loads `.claude/rules/` and AGENTS.md picks the closest file: nested
+//! scopes below the discovery root, the root itself, and ancestors above it
+//! (stopping before the filesystem root). The user-level directory is only
+//! ever read as the global scope, never as an ancestor.
 
 use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
+use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+
+/// Which rule scopes take part in a match.
+pub(super) struct Scopes<'a> {
+    /// The user's home directory, whose `.agents/rules/` is the global scope.
+    pub home: Option<&'a Path>,
+    /// Read the global scope.
+    pub global: bool,
+    /// Read scopes between the discovery root and each target.
+    pub nested: bool,
+    /// Read scopes above the discovery root.
+    pub ancestors: bool,
+}
+
+/// A file name no specific pattern should match. Matching a directory target
+/// as if it held this file asks whether a pattern covers the whole directory
+/// (`src/`, `src/**`, `**`), without reading its contents.
+const DIRECTORY_PROBE: &str = "\u{FFFD}agent-rules-tool-directory-probe\u{FFFD}";
 
 struct Target {
     path: PathBuf,
@@ -23,12 +47,24 @@ impl Target {
     }
 }
 
+/// Conflict precedence from the agent-rules-spec RFC ("When rules conflict"):
+/// higher `priority`, then the more specific path, then the rule closer to
+/// the working directory. Fields are compared in declaration order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Precedence {
+    priority: i64,
+    specificity: usize,
+    proximity: usize,
+}
+
 /// Match rules for caller-provided absolute paths without consulting the
 /// process environment or writing command output.
+///
+/// The result is ordered from lowest to highest precedence, so the rule that
+/// wins a conflict is read last.
 pub(super) fn match_paths(
     root: &Path,
-    global_scope: Option<&Path>,
-    include_nested: bool,
+    scopes: &Scopes<'_>,
     paths: &[PathBuf],
 ) -> Result<Vec<PathBuf>, Error> {
     let root = resolve_path(root)?;
@@ -45,7 +81,7 @@ pub(super) fn match_paths(
             let path = resolve_path(path)?;
             if !path.starts_with(&root) {
                 return Err(Error::InvalidInput(format!(
-                    "target is outside discovery root: {}",
+                    "target is outside discovery root: {} (pass --root)",
                     path.display()
                 )));
             }
@@ -55,44 +91,59 @@ pub(super) fn match_paths(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let home = scopes.home.map(resolve_path).transpose()?;
 
-    let mut matched = BTreeSet::new();
-    if let Some(global_scope) = global_scope {
-        let global_scope = resolve_path(global_scope)?;
-        let global_targets: Vec<_> = targets.iter().collect();
+    let mut matched = BTreeMap::new();
+    if let Some(home) = home.as_deref().filter(|_| scopes.global) {
+        // User-level patterns are relative to the discovery root, as Claude
+        // Code resolves `~/.claude/rules/` against the working directory.
+        let all_targets: Vec<_> = targets.iter().collect();
         match_scope(
-            &global_scope.join(".agents/rules"),
+            &home.join(".agents/rules"),
             &root,
-            &global_targets,
+            0,
+            &all_targets,
             &mut matched,
         )?;
     }
 
-    // Collect only ancestor directories. A nested scope may belong to more
-    // than one target, but each rule directory is read once.
-    let mut scopes: BTreeMap<PathBuf, Vec<&Target>> = BTreeMap::new();
+    // Each rule directory is read once, for every target it is an ancestor of.
+    let mut project_scopes: BTreeMap<PathBuf, Vec<&Target>> = BTreeMap::new();
     for target in &targets {
-        scopes.entry(root.clone()).or_default().push(target);
-        if include_nested {
-            for scope in target.containing_dir().ancestors() {
-                if scope == root {
-                    break;
-                }
-                scopes.entry(scope.to_path_buf()).or_default().push(target);
+        for scope in target.containing_dir().ancestors() {
+            let include = if scope == root {
+                true
+            } else if scope.starts_with(&root) {
+                scopes.nested
+            } else {
+                // As Claude Code does for CLAUDE.md, skip the filesystem root.
+                scopes.ancestors && scope.parent().is_some()
+            };
+            if include && Some(scope) != home.as_deref() {
+                project_scopes
+                    .entry(scope.to_path_buf())
+                    .or_default()
+                    .push(target);
             }
         }
     }
-    for (scope, scoped_targets) in scopes {
+    for (scope, scoped_targets) in project_scopes {
+        // Deeper scopes are closer to the working directory. Global rules
+        // (proximity 0) come before every project scope.
+        let proximity = 1 + scope.components().count();
         match_scope(
             &scope.join(".agents/rules"),
             &scope,
+            proximity,
             &scoped_targets,
             &mut matched,
         )?;
     }
 
-    // Return the entire validated, sorted result or an error; no partial match.
-    Ok(matched.into_iter().collect())
+    // Return the entire validated, ordered result or an error; no partial match.
+    let mut ordered: Vec<_> = matched.into_iter().collect();
+    ordered.sort_by(|(a_path, a), (b_path, b)| a.cmp(b).then_with(|| a_path.cmp(b_path)));
+    Ok(ordered.into_iter().map(|(path, _)| path).collect())
 }
 
 // Resolve relative paths and existing symlinks, retaining nonexistent suffixes.
@@ -131,48 +182,90 @@ fn path_error(path: &Path, err: impl std::fmt::Display) -> Error {
     Error::InvalidInput(format!("{}: {err}", path.display()))
 }
 
-// The scope itself may be a symlink (e.g. a shared dotfiles directory). Do not
-// follow directory links inside it: those could leave the rule directory or
-// form cycles. Only Markdown files are candidates.
+// Collect Markdown files recursively, following directory symlinks as `lint`
+// does (a shared rules folder is a common setup). Each real directory is read
+// once, so link cycles terminate.
 fn rule_files(directory: &Path) -> Result<Vec<PathBuf>, Error> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let mut files = Vec::new();
+    collect_rule_files(directory, &mut HashSet::new(), &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn collect_rule_files(
+    directory: &Path,
+    visited: &mut HashSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), Error> {
+    let canonical = match fs::canonicalize(directory) {
+        Ok(canonical) => canonical,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(path_error(directory, err)),
     };
-    let mut files = Vec::new();
+    if !canonical.is_dir() || !visited.insert(canonical) {
+        return Ok(());
+    }
+    let entries = fs::read_dir(directory).map_err(|err| path_error(directory, err))?;
     for entry in entries {
-        let entry = entry.map_err(|err| path_error(directory, err))?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(|err| path_error(&path, err))?;
-        if kind.is_dir() {
-            files.extend(rule_files(&path)?);
-        } else if path.extension().is_some_and(|ext| ext == "md")
-            && (kind.is_file() || kind.is_symlink() && path.is_file())
-        {
+        let path = entry.map_err(|err| path_error(directory, err))?.path();
+        if path.is_dir() {
+            collect_rule_files(&path, visited, files)?;
+        } else if path.extension().is_some_and(|ext| ext == "md") && path.is_file() {
             files.push(path);
         }
     }
-    files.sort();
-    Ok(files)
+    Ok(())
 }
 
 fn match_scope(
     rules_dir: &Path,
     scope: &Path,
+    proximity: usize,
     targets: &[&Target],
-    matched: &mut BTreeSet<PathBuf>,
+    matched: &mut BTreeMap<PathBuf, Precedence>,
 ) -> Result<(), Error> {
-    for rule in rule_files(rules_dir)? {
-        let content = fs::read_to_string(&rule).map_err(|err| path_error(&rule, err))?;
+    for path in rule_files(rules_dir)? {
+        let rule = Rule::load(&path)?;
+        let Some(specificity) = rule.specificity(scope, targets) else {
+            continue;
+        };
+        let precedence = Precedence {
+            priority: rule.priority,
+            specificity,
+            proximity,
+        };
+        let entry = matched.entry(path).or_insert(precedence);
+        *entry = (*entry).max(precedence);
+    }
+    Ok(())
+}
+
+/// How a rule is activated by file access. Manual rules and discovery drafts
+/// have no activation.
+enum Activation {
+    Always,
+    Auto(Gitignore),
+}
+
+/// A validated rule file, reduced to what matching needs.
+struct Rule {
+    activation: Option<Activation>,
+    priority: i64,
+}
+
+impl Rule {
+    /// Read and lint one rule file. Any lint error, or an invalid glob even in
+    /// an inactive rule, is an error rather than a silently skipped rule.
+    fn load(path: &Path) -> Result<Self, Error> {
+        let content = fs::read_to_string(path).map_err(|err| path_error(path, err))?;
         let options = LintOptions {
-            filename_hint: rule
+            filename_hint: path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::to_string),
             ..Default::default()
         };
-        let report = lint_string(&content, &options).map_err(|err| path_error(&rule, err))?;
+        let report = lint_string(&content, &options).map_err(|err| path_error(path, err))?;
         let errors = report
             .violations
             .iter()
@@ -180,23 +273,26 @@ fn match_scope(
             .map(|v| format!("{}: {} ({})", v.field, v.message, v.spec_ref))
             .collect::<Vec<_>>();
         if !errors.is_empty() {
-            return Err(path_error(&rule, errors.join("; ")));
+            return Err(path_error(path, errors.join("; ")));
         }
-        let parsed = parse_rule(&content).map_err(|err| path_error(&rule, err))?;
-        let frontmatter = &parsed.frontmatter;
-        // Compile even patterns in inactive rules: invalid globs are errors,
-        // never silently dropped or masked by a trigger.
+
+        let frontmatter = parse_rule(&content)
+            .map_err(|err| path_error(path, err))?
+            .frontmatter;
         let mut builder = GitignoreBuilder::new(".");
         builder.allow_unclosed_class(false);
-        if let Some(paths) = frontmatter.get("paths").and_then(|v| v.as_array()) {
-            for pattern in paths {
-                let pattern = pattern.as_str().expect("validated by embedded schema");
-                builder
-                    .add_line(Some(rule.clone()), pattern)
-                    .map_err(|err| path_error(&rule, err))?;
-            }
+        for pattern in frontmatter
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let pattern = pattern.as_str().expect("validated by embedded schema");
+            builder
+                .add_line(Some(path.to_path_buf()), pattern)
+                .map_err(|err| path_error(path, err))?;
         }
-        let globs = builder.build().map_err(|err| path_error(&rule, err))?;
+        let globs = builder.build().map_err(|err| path_error(path, err))?;
 
         let discovery = frontmatter
             .get("discovery")
@@ -206,33 +302,82 @@ fn match_scope(
             .get("trigger")
             .and_then(|v| v.as_str())
             .unwrap_or("always");
-        if !discovery
-            && match trigger {
-                "always" => true,
-                "auto" => targets.iter().any(|target| {
+        let activation = match trigger {
+            _ if discovery => None,
+            "always" => Some(Activation::Always),
+            "auto" => Some(Activation::Auto(globs)),
+            _ => None,
+        };
+        let priority = frontmatter
+            .get("priority")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        Ok(Self {
+            activation,
+            priority,
+        })
+    }
+
+    /// The specificity with which this rule applies to any of the targets in
+    /// its scope, or `None` when it applies to none of them.
+    fn specificity(&self, scope: &Path, targets: &[&Target]) -> Option<usize> {
+        match self.activation.as_ref()? {
+            Activation::Always => Some(0),
+            Activation::Auto(globs) => targets
+                .iter()
+                .filter_map(|target| {
                     let relative = target
                         .path
                         .strip_prefix(scope)
                         .expect("target is within scope");
-                    path_matches(&globs, relative, target.is_dir)
-                }),
-                _ => false,
-            }
-        {
-            matched.insert(rule);
+                    target_specificity(globs, relative, target.is_dir)
+                })
+                .max(),
         }
     }
-    Ok(())
 }
 
-// Gitignore-style directory patterns also cover files in those directories.
-// Check only the target's ancestors, never the contents of a directory target.
-// As in Git, an excluded ancestor cannot be undone by a later child negation.
-fn path_matches(globs: &Gitignore, relative: &Path, is_dir: bool) -> bool {
-    if relative.as_os_str().is_empty() {
-        return globs.matched(Path::new("."), is_dir).is_ignore();
+// Returns the specificity of the pattern that selects the target, or `None`
+// when the rule does not apply to it.
+//
+// A directory target is matched as a file inside it, so only patterns that
+// cover the whole directory apply; its contents are never read.
+fn target_specificity(globs: &Gitignore, relative: &Path, is_dir: bool) -> Option<usize> {
+    if is_dir {
+        decide(globs, &relative.join(DIRECTORY_PROBE))
+    } else {
+        decide(globs, relative)
     }
-    relative.ancestors().any(|path| {
-        !path.as_os_str().is_empty() && globs.matched(path, path != relative || is_dir).is_ignore()
-    })
+}
+
+// The nearest decision wins: the path itself first, then its parent
+// directories, so `generated/` covers `generated/a.rs` while a later
+// `!generated/keep.rs` or `!src/gen/**` still excludes those files. This
+// differs from Git, where an excluded directory cannot be re-included, but
+// matches the spec's intent that rules apply to the files their patterns
+// select.
+fn decide(globs: &Gitignore, file: &Path) -> Option<usize> {
+    for candidate in file.ancestors() {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        // Everything above the file itself is a directory.
+        match globs.matched(candidate, candidate != file) {
+            Match::Ignore(glob) => return Some(literal_depth(glob.original())),
+            Match::Whitelist(_) => return None,
+            Match::None => {}
+        }
+    }
+    None
+}
+
+// RFC: "more specific path wins (`src/api/auth/**` beats `src/**`)". Measure
+// it as the number of leading path segments without glob syntax.
+fn literal_depth(pattern: &str) -> usize {
+    pattern
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .split('/')
+        .take_while(|segment| !segment.is_empty() && !segment.contains(['*', '?', '[', '{', '\\']))
+        .count()
 }

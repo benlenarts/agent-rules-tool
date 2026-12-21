@@ -47,8 +47,9 @@ async fn run(cli: Cli) -> Result<u8, agent_rules_tool::Error> {
             root,
             no_global,
             no_nested,
+            no_ancestors,
             paths,
-        } => run_match(root, no_global, no_nested, paths),
+        } => run_match(root, no_global, no_nested, no_ancestors, paths),
         Commands::Migrate {
             from,
             directory,
@@ -131,21 +132,30 @@ fn run_match(
     root: Option<PathBuf>,
     no_global: bool,
     no_nested: bool,
+    no_ancestors: bool,
     paths: Vec<PathBuf>,
 ) -> Result<u8, agent_rules_tool::Error> {
     let cwd = env::current_dir()?;
     let root = cwd.join(root.unwrap_or_default());
     let paths: Vec<_> = paths.into_iter().map(|path| cwd.join(path)).collect();
-    let global_scope = if no_global {
-        None
-    } else {
-        env::home_dir().map(|home| cwd.join(home))
+    // Home is needed even with --no-global: it is never read as an ancestor.
+    let home = env::home_dir().map(|home| cwd.join(home));
+    let scopes = matching::Scopes {
+        home: home.as_deref(),
+        global: !no_global,
+        nested: !no_nested,
+        ancestors: !no_ancestors,
     };
-    let matches = matching::match_paths(&root, global_scope.as_deref(), !no_nested, &paths)?;
+    let matches = matching::match_paths(&root, &scopes, &paths)?;
 
     let mut stdout = io::stdout().lock();
     for path in matches {
-        writeln!(stdout, "{}", path.display())?;
+        match writeln!(stdout, "{}", path.display()) {
+            Ok(()) => {}
+            // A reader that stops early (`| head`) is not a failure.
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(0),
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(0)
 }

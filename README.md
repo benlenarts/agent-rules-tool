@@ -76,23 +76,33 @@ agent-rules-tool match --root /path/to/project /path/to/project
 * `--root`: discovery root (defaults to the current working directory).
   Relative targets are still resolved from the current working directory.
 * `--no-global`: skip rules under `~/.agents/rules/`.
-* `--no-nested`: skip nested project rule directories; root rules still apply.
+* `--no-nested`: skip rule directories below the root; root rules still apply.
+* `--no-ancestors`: skip rule directories above the root.
 
-The command searches the root and the ancestor directories of each target
-for `.agents/rules/`, recursively reading Markdown files only inside those
-rule directories. Directory targets themselves are matched without walking
-their descendants. New file paths are supported. Targets must be within
-the discovery root.
+For each target, the command walks up from the target's directory and
+reads `.agents/rules/` in every directory on the way, the way Claude Code
+loads `.claude/rules/`: nested directories below the root, the root itself,
+and ancestors above it, stopping before the filesystem root. Your home
+directory is only ever read as the global scope, never as an ancestor.
+Markdown files are read recursively inside each rule directory, following
+symlinked folders. Nothing else in the project is traversed. New file paths
+are supported. Targets must be within the discovery root.
 
 Rules with `trigger: always` (including missing triggers) apply within
 their scope. Rules with `trigger: auto` apply on Gitignore-style path
 matches relative to their owning directory, or relative to the discovery
-root for global rules. Manual rules and discovery drafts are excluded;
-keywords are not evaluated.
+root for global rules. The closest decision wins: `!src/gen/**` excludes
+files that `src/**` includes. A directory target matches only patterns that
+cover the whole directory (`src/`, `src/**`), and its contents are never read.
+Manual rules and discovery drafts are excluded; keywords are not evaluated.
 
-Results are sorted and deduplicated, one absolute rule path per line on
-stdout. No matches is successful with empty stdout. Invalid rules or
-patterns fail with a diagnostic on stderr and no partial results.
+Results are deduplicated, one absolute rule path per line on stdout,
+ordered from lowest to highest precedence per the spec's conflict rules:
+`priority`, then the more specific path, then closeness to the target, with
+global rules first. When rules conflict, the last one wins. No matches is
+successful with empty stdout. An invalid rule or pattern in any scope read,
+including an ancestor, fails the command with a diagnostic on stderr and no
+partial results.
 
 #### Agent integration
 
