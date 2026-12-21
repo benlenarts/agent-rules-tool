@@ -13,7 +13,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
+        // Plain paths, as users write them; not Windows `\\?\` paths.
+        let base = dunce::canonicalize(temp.path()).unwrap();
         let root = base.join("project");
         let home = base.join("home");
         fs::create_dir_all(&root).unwrap();
@@ -714,4 +715,16 @@ fn user_specificity_is_measured_from_the_root() {
     );
     // `project/src/**` in ~ covers what `src/**` would cover at the root.
     assert_ordered(f.run(&["src/api/a.rs"]), &[rust, user, api]);
+}
+
+#[cfg(windows)]
+#[test]
+fn output_paths_are_not_extended_length_paths() {
+    let f = Fixture::new();
+    f.rule(&f.root, "rule.md", "Always");
+    let paths = stdout_paths(f.run(&["x.rs"]));
+    assert!(!paths.is_empty());
+    for path in paths {
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"), "{path:?}");
+    }
 }

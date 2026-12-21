@@ -89,7 +89,7 @@ pub(super) fn match_paths(
             root.display()
         )));
     }
-    let root = root.canonicalize().map_err(|err| path_error(&root, err))?;
+    let root = dunce::canonicalize(&root).map_err(|err| path_error(&root, err))?;
     let targets = paths
         .iter()
         .map(|path| {
@@ -177,6 +177,7 @@ pub(super) fn match_paths(
 
 // Resolve relative paths and existing symlinks, retaining nonexistent suffixes.
 // Canonicalizing existing components also prevents symlink escapes from root.
+// `dunce` keeps Windows paths in their plain form rather than `\\?\C:\...`.
 fn resolve_path(path: &Path) -> Result<PathBuf, Error> {
     let mut resolved = PathBuf::new();
     for component in path.components() {
@@ -187,7 +188,7 @@ fn resolve_path(path: &Path) -> Result<PathBuf, Error> {
             }
             Component::Normal(name) => {
                 resolved.push(name);
-                match fs::canonicalize(&resolved) {
+                match dunce::canonicalize(&resolved) {
                     Ok(canonical) => resolved = canonical,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         // A broken symlink is not a nonexistent file target:
@@ -274,7 +275,7 @@ impl Found {
                 specificity,
                 proximity,
             };
-            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let key = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let candidate = (precedence, path);
             let entry = self.matched.entry(key).or_insert_with(|| candidate.clone());
             // On a tie, the shortest path is the most direct one.
