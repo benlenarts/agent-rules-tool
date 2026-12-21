@@ -635,16 +635,73 @@ fn user_path_rules_are_relative_to_home() {
 }
 
 #[test]
-fn user_path_rules_do_not_match_outside_home() {
+fn floating_user_patterns_match_outside_home() {
     let f = Fixture::new();
     // The fixture's home is a sibling of the project.
     let always = f.rule(&f.home, "always.md", "Always");
-    f.rule(
+    let any_rust = f.rule(
         &f.home,
         "any-rust.md",
         "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
     );
-    assert_matches(f.run(&["src/main.rs"]), vec![always]);
+    let bare = f.rule(
+        &f.home,
+        "bare.md",
+        "---\ntrigger: auto\npaths: [\"*.rs\"]\n---\n",
+    );
+    // Matched against the absolute path, not the path below the root.
+    let absolute = f.rule(
+        &f.home,
+        "absolute.md",
+        "---\ntrigger: auto\npaths: [\"**/project/src/**\"]\n---\n",
+    );
+    let negated = f.rule(
+        &f.home,
+        "negated.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\", \"!**/gen/**\"]\n---\n",
+    );
+    // Anchored to the home directory, so it cannot match outside it.
+    f.rule(
+        &f.home,
+        "anchored.md",
+        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
+    );
+    let main = vec![
+        always.clone(),
+        any_rust.clone(),
+        bare.clone(),
+        absolute.clone(),
+        negated,
+    ];
+    assert_matches(f.run(&["src/main.rs"]), main.clone());
+    fs::create_dir_all(f.root.join("src")).unwrap();
+    assert_matches(f.run(&["--root", "src", "src/main.rs"]), main);
+    assert_matches(
+        f.run(&["src/gen/a.rs"]),
+        vec![always, any_rust, bare, absolute],
+    );
+}
+
+#[test]
+fn anchored_user_patterns_warn() {
+    let f = Fixture::new();
+    let patterns = "---\ntrigger: auto\npaths: [\"**/*.rs\", \"!src/gen/**\"]\n---\n";
+    f.rule(&f.root, "project.md", patterns);
+    let output = f.run(&["src/gen/a.rs"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("warning:")),
+        "stderr: {stderr}"
+    );
+    assert_matches(output, vec![]);
+
+    let user = f.rule(&f.home, "user.md", patterns);
+    let output = f.run(&["src/main.rs"]);
+    assert_warning(&output, "!src/gen/**");
+    // The negation is about ~/src/gen, so the project's generated code matches.
+    let output = f.run(&["src/gen/a.rs"]);
+    assert_warning(&output, "anchored");
+    assert_matches(output, vec![user]);
 }
 
 #[test]

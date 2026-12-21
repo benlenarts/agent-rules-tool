@@ -98,10 +98,13 @@ the discovery root.
 
 Rules with `trigger: always` (including missing triggers) apply within
 their scope. Rules with `trigger: auto` apply on Gitignore-style path
-matches relative to the directory that holds their `.agents/`; for
-user-level rules that is your home directory, so `**/*.rs` in
-`~/.agents/rules/` matches Rust files anywhere under `~` but not outside it
-(always rules apply everywhere). The closest decision
+matches relative to the directory that holds their `.agents/`. For
+user-level rules that is your home directory, and floating patterns
+(no slash except a trailing one, or a leading `**/`: `*.rs`, `**/*.rs`,
+`target/`) also match the absolute path of files outside `~`, so they work
+in any workspace. Anchored user-level patterns such as `src/**` or
+`!src/gen/**` only select files under `~`, so each one gets a
+`warning:` line; start it with `**/` to match anywhere. The closest decision
 wins: `!src/gen/**` excludes files that `src/**` includes. A directory target
 matches the patterns that match any file directly inside it (`src/`,
 `src/**`, `src/*`); its contents are never read, so negations below it, such
@@ -130,7 +133,7 @@ Before working with any file, run
 `agent-rules-tool match --root <your workspace root>`
 with the relevant file paths. Read and apply the returned
 rule files whose contents are not already in your context.
-If it prints warnings, tell the user which rules were skipped.
+If it prints warnings, pass them on to the user.
 ```
 
 Passing `--root` makes the result independent of where the agent's shell

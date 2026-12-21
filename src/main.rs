@@ -148,9 +148,9 @@ fn run_match(
     };
     let matches = matching::match_paths(&root, &scopes, &paths)?;
     for warning in &matches.warnings {
-        // Like the command-failure message, skipped rules must stay visible
+        // Like the command-failure message, warnings must stay visible
         // even when tracing is disabled.
-        eprintln!("warning: skipping {warning}");
+        eprintln!("warning: {warning}");
     }
 
     let mut stdout = io::stdout().lock();

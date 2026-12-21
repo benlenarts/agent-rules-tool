@@ -7,7 +7,8 @@
 //! user-level rules and is never read as an ancestor, a descendant or the
 //! root scope; only `Scopes::user` controls it. Every scope's patterns,
 //! the user scope's included, are relative to the directory holding its
-//! `.agents/`.
+//! `.agents/`; floating user-level patterns also match the absolute paths of
+//! targets outside the home directory.
 
 use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
@@ -114,7 +115,7 @@ pub(super) fn match_paths(
         Ok(home) => home,
         Err(err) => {
             if scopes.user {
-                found.warnings.push(format!("user-level rules: {err}"));
+                found.skip(format!("user-level rules: {err}"));
             }
             None
         }
@@ -122,8 +123,9 @@ pub(super) fn match_paths(
     let root_depth = root.components().count() as isize;
     if let Some(home) = home.as_deref().filter(|_| scopes.user) {
         // User-level patterns are relative to the home directory, like any
-        // scope's, so path rules only select files under it. Always rules
-        // apply to every target.
+        // scope's. Floating patterns (`*.rs`, `**/*.rs`) also match targets
+        // outside it, against their absolute path. Always rules apply to
+        // every target.
         let all_targets: Vec<_> = targets.iter().collect();
         let offset = home.components().count() as isize - root_depth;
         found.scan(&home.join(".agents/rules"), home, offset, 0, &all_targets);
@@ -222,6 +224,11 @@ struct Found {
 }
 
 impl Found {
+    /// Warn about something that could not be used.
+    fn skip(&mut self, warning: String) {
+        self.warnings.push(format!("skipping {warning}"));
+    }
+
     /// Match every rule in one rule directory against the targets in its scope.
     ///
     /// `offset` is the scope's depth relative to the discovery root, so that
@@ -241,10 +248,23 @@ impl Found {
             let rule = match Rule::load(&path) {
                 Ok(rule) => rule,
                 Err(warning) => {
-                    self.warnings.push(warning);
+                    self.skip(warning);
                     continue;
                 }
             };
+            // Proximity 0 is the user scope, where an anchored pattern only
+            // selects files under the home directory.
+            if proximity == 0 {
+                for pattern in &rule.anchored {
+                    self.warnings.push(describe(
+                        &path,
+                        format!(
+                            "pattern `{pattern}` is anchored to the home directory; \
+                             start it with `**/` to match anywhere"
+                        ),
+                    ));
+                }
+            }
             let Some(depth) = rule.literal_depth(scope, targets) else {
                 continue;
             };
@@ -278,7 +298,7 @@ impl Found {
             Ok(canonical) => canonical,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return,
             Err(err) => {
-                self.warnings.push(describe(directory, err));
+                self.skip(describe(directory, err));
                 return;
             }
         };
@@ -288,7 +308,7 @@ impl Found {
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(err) => {
-                self.warnings.push(describe(directory, err));
+                self.skip(describe(directory, err));
                 return;
             }
         };
@@ -296,7 +316,7 @@ impl Found {
             let path = match entry {
                 Ok(entry) => entry.path(),
                 Err(err) => {
-                    self.warnings.push(describe(directory, err));
+                    self.skip(describe(directory, err));
                     continue;
                 }
             };
@@ -313,19 +333,35 @@ impl Found {
 /// have no activation.
 enum Activation {
     Always,
-    Auto {
-        /// All patterns, which decide whether the rule applies.
-        globs: Gitignore,
-        /// Each positive pattern on its own, with its literal depth, to find
-        /// the most specific pattern that matches.
-        positives: Vec<(Gitignore, usize)>,
-    },
+    Auto(Box<Patterns>),
+}
+
+/// The compiled `paths` of an auto rule.
+struct Patterns {
+    /// All patterns, which decide whether the rule applies.
+    globs: Gitignore,
+    /// Only the floating patterns, for targets outside the scope.
+    floating: Gitignore,
+    /// Each positive pattern on its own, to find the most specific pattern
+    /// that matches.
+    positives: Vec<Positive>,
+}
+
+/// One positive pattern of a rule.
+struct Positive {
+    glob: Gitignore,
+    /// Literal depth, see [`literal_depth`].
+    depth: usize,
+    /// See [`is_floating`].
+    floating: bool,
 }
 
 /// A validated rule file, reduced to what matching needs.
 struct Rule {
     activation: Option<Activation>,
     priority: i64,
+    /// Path patterns tied to the rule's scope rather than floating.
+    anchored: Vec<String>,
 }
 
 impl Rule {
@@ -373,10 +409,19 @@ impl Rule {
             builder.build().map_err(|err| describe(path, err))
         };
         let globs = compile(&patterns)?;
+        let (floating, anchored): (Vec<&str>, Vec<&str>) =
+            patterns.iter().partition(|pattern| is_floating(pattern));
+        let floating = compile(&floating)?;
         let positives = patterns
             .iter()
             .filter(|pattern| !pattern.starts_with('!'))
-            .map(|pattern| Ok((compile(&[pattern])?, literal_depth(pattern))))
+            .map(|pattern| {
+                Ok(Positive {
+                    glob: compile(&[pattern])?,
+                    depth: literal_depth(pattern),
+                    floating: is_floating(pattern),
+                })
+            })
             .collect::<Result<Vec<_>, String>>()?;
 
         let discovery = frontmatter
@@ -390,7 +435,11 @@ impl Rule {
         let activation = match trigger {
             _ if discovery => None,
             "always" => Some(Activation::Always),
-            "auto" => Some(Activation::Auto { globs, positives }),
+            "auto" => Some(Activation::Auto(Box::new(Patterns {
+                globs,
+                floating,
+                positives,
+            }))),
             _ => None,
         };
         // The schema's "integer" also admits whole floats such as `5.0`.
@@ -398,9 +447,14 @@ impl Rule {
             .get("priority")
             .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
             .unwrap_or(0);
+        let anchored = match activation {
+            Some(Activation::Auto(_)) => anchored.into_iter().map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
         Ok(Self {
             activation,
             priority,
+            anchored,
         })
     }
 
@@ -410,24 +464,38 @@ impl Rule {
     fn literal_depth(&self, scope: &Path, targets: &[&Target]) -> Option<usize> {
         match self.activation.as_ref()? {
             Activation::Always => Some(0),
-            Activation::Auto { globs, positives } => targets
+            Activation::Auto(patterns) => targets
                 .iter()
                 .filter_map(|target| {
-                    // A target outside the home directory is outside the user scope.
-                    let relative = target.path.strip_prefix(scope).ok()?;
+                    // Only the user scope has targets outside it. There,
+                    // floating patterns match the absolute path and anchored
+                    // ones cannot match.
+                    let (relative, globs, inside) = match target.path.strip_prefix(scope) {
+                        Ok(relative) => (relative.to_path_buf(), &patterns.globs, true),
+                        Err(_) => (
+                            target
+                                .path
+                                .components()
+                                .filter(|c| matches!(c, Component::Normal(_)))
+                                .collect(),
+                            &patterns.floating,
+                            false,
+                        ),
+                    };
                     // A directory target is matched as a file inside it, so
                     // only patterns covering the directory apply; its
                     // contents are never read.
                     let file = if target.is_dir {
                         relative.join(DIRECTORY_PROBE)
                     } else {
-                        relative.to_path_buf()
+                        relative
                     };
                     applies(globs, &file).then(|| {
-                        positives
+                        patterns
+                            .positives
                             .iter()
-                            .filter(|(glob, _)| applies(glob, &file))
-                            .map(|(_, depth)| *depth)
+                            .filter(|p| (inside || p.floating) && applies(&p.glob, &file))
+                            .map(|p| p.depth)
                             .max()
                             .unwrap_or(0)
                     })
@@ -456,6 +524,15 @@ fn applies(globs: &Gitignore, file: &Path) -> bool {
         }
     }
     false
+}
+
+// Gitignore: a pattern without a slash (a trailing one aside), or one
+// starting with `**/`, matches in any directory; any other slash anchors it
+// to the directory holding the rules.
+fn is_floating(pattern: &str) -> bool {
+    let pattern = pattern.strip_prefix('!').unwrap_or(pattern);
+    let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+    pattern.starts_with("**/") || !pattern.contains('/')
 }
 
 // RFC: "more specific path wins (`src/api/auth/**` beats `src/**`)". Measure
