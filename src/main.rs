@@ -45,11 +45,11 @@ async fn run(cli: Cli) -> Result<u8, agent_rules_tool::Error> {
         } => run_lint(directory, input_file, severity, report).await,
         Commands::Match {
             root,
-            no_global,
+            no_user,
             no_nested,
             no_ancestors,
             paths,
-        } => run_match(root, no_global, no_nested, no_ancestors, paths),
+        } => run_match(root, no_user, no_nested, no_ancestors, paths),
         Commands::Migrate {
             from,
             directory,
@@ -130,7 +130,7 @@ async fn run_lint(
 
 fn run_match(
     root: Option<PathBuf>,
-    no_global: bool,
+    no_user: bool,
     no_nested: bool,
     no_ancestors: bool,
     paths: Vec<PathBuf>,
@@ -138,11 +138,11 @@ fn run_match(
     let cwd = env::current_dir()?;
     let root = cwd.join(root.unwrap_or_default());
     let paths: Vec<_> = paths.into_iter().map(|path| cwd.join(path)).collect();
-    // Home is needed even with --no-global: it is never read as an ancestor.
+    // Home is needed even with --no-user: it is never read as an ancestor.
     let home = env::home_dir().map(|home| cwd.join(home));
     let scopes = matching::Scopes {
         home: home.as_deref(),
-        global: !no_global,
+        user: !no_user,
         nested: !no_nested,
         ancestors: !no_ancestors,
     };

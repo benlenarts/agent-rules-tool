@@ -69,21 +69,26 @@ List the absolute paths of rules applicable to one or more files or directories:
 ```bash
 agent-rules-tool match .
 agent-rules-tool match src/main.rs src/lib.rs
-agent-rules-tool match --no-global src/main.rs
+agent-rules-tool match --no-user src/main.rs
 agent-rules-tool match --root /path/to/project /path/to/project
 ```
 
 * `--root`: discovery root (defaults to the current working directory).
   Relative targets are still resolved from the current working directory.
-* `--no-global`: skip rules under `~/.agents/rules/`.
+* `--no-user`: skip user-level rules in `~/.agents/rules/`.
 * `--no-nested`: skip rule directories below the root; root rules still apply.
 * `--no-ancestors`: skip rule directories above the root.
+
+`~/.agents/rules/` always holds user-level rules, wherever your home is, and
+only `--no-user` controls it. So with a project under `~`, `--no-ancestors`
+still applies your user-level rules; and when the root is your home
+directory itself, `--no-user` skips its rules even though it is the root.
 
 For each target, the command walks up from the target's directory and
 reads `.agents/rules/` in every directory on the way, the way Claude Code
 loads `.claude/rules/`: nested directories below the root, the root itself,
 and ancestors above it, stopping before the filesystem root. Your home
-directory is only ever read as the global scope, never as an ancestor.
+directory is never read as an ancestor or as the root (see `--no-user`).
 Markdown files are read recursively inside each rule directory, following
 symlinked folders. Nothing else in the project is traversed. New file paths
 are supported. Targets must be within the discovery root.
@@ -91,7 +96,7 @@ are supported. Targets must be within the discovery root.
 Rules with `trigger: always` (including missing triggers) apply within
 their scope. Rules with `trigger: auto` apply on Gitignore-style path
 matches relative to their owning directory, or relative to the discovery
-root for global rules. The closest decision wins: `!src/gen/**` excludes
+root for user-level rules. The closest decision wins: `!src/gen/**` excludes
 files that `src/**` includes. A directory target matches only patterns that
 cover the whole directory (`src/`, `src/**`), and its contents are never read.
 Manual rules and discovery drafts are excluded; keywords are not evaluated.
@@ -99,7 +104,7 @@ Manual rules and discovery drafts are excluded; keywords are not evaluated.
 Results are deduplicated, one absolute rule path per line on stdout,
 ordered from lowest to highest precedence per the spec's conflict rules:
 `priority`, then the more specific path, then closeness to the target, with
-global rules first. When rules conflict, the last one wins. No matches is
+user-level rules first. When rules conflict, the last one wins. No matches is
 successful with empty stdout. A rule that cannot be read, fails linting or
 has an invalid pattern is skipped with a `warning:` line on stderr, so one
 broken file (for example in an ancestor directory) does not hide every other

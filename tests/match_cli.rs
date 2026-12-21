@@ -99,9 +99,9 @@ fn assert_failure(output: Output, diagnostic: &str) {
 #[test]
 fn discovery_scope_flags_and_target_union() {
     let f = Fixture::new();
-    let global = f.rule(
+    let user = f.rule(
         &f.home,
-        "global.md",
+        "user.md",
         "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
     );
     let root = f.rule(&f.root, "sub/root.md", "Always");
@@ -119,18 +119,18 @@ fn discovery_scope_flags_and_target_union() {
     // All paths may be nonexistent; nested patterns are relative to their own scope.
     assert_matches(
         f.run(&["src/main.rs", "src/lib.rs", "src/main.rs"]),
-        vec![global.clone(), root.clone(), rust.clone(), nested.clone()],
+        vec![user.clone(), root.clone(), rust.clone(), nested.clone()],
     );
     assert_matches(
-        f.run(&["--no-global", "src/main.rs", "other/a.txt"]),
+        f.run(&["--no-user", "src/main.rs", "other/a.txt"]),
         vec![root.clone(), rust.clone(), nested.clone(), sibling],
     );
     assert_matches(
         f.run(&["--no-nested", "src/main.rs"]),
-        vec![global, root.clone(), rust.clone()],
+        vec![user, root.clone(), rust.clone()],
     );
     assert_matches(
-        f.run(&["--no-global", "--no-nested", "src/main.rs"]),
+        f.run(&["--no-user", "--no-nested", "src/main.rs"]),
         vec![root, rust],
     );
 }
@@ -331,15 +331,15 @@ fn ancestor_rules_apply_unless_disabled() {
 }
 
 #[test]
-fn home_is_never_read_as_an_ancestor() {
+fn home_above_root_is_only_controlled_by_no_user() {
     let f = Fixture::new();
     // Make the user's home an ancestor of the project.
     let home = f.base.clone();
-    // As a global rule this is relative to the discovery root, so it matches
+    // As a user-level rule this is relative to the discovery root, so it matches
     // `lib.rs`; read as an ancestor it would match `project/lib.rs` instead.
-    let global = f.rule(
+    let user = f.rule(
         &home,
-        "global.md",
+        "user.md",
         "---\ntrigger: auto\npaths: [\"/lib.rs\"]\n---\n",
     );
     let run = |args: &[&str]| {
@@ -350,14 +350,33 @@ fn home_is_never_read_as_an_ancestor() {
             .output()
             .unwrap()
     };
-    assert_matches(run(&["lib.rs"]), vec![global]);
-    assert_matches(run(&["--no-global", "lib.rs"]), vec![]);
+    assert_matches(run(&["lib.rs"]), vec![user.clone()]);
+    // Only --no-user controls the home directory, even above the root.
+    assert_matches(run(&["--no-ancestors", "lib.rs"]), vec![user]);
+    assert_matches(run(&["--no-user", "lib.rs"]), vec![]);
+}
+
+#[test]
+fn home_as_root_is_still_user_scope() {
+    let f = Fixture::new();
+    let user = f.rule(&f.root, "user.md", "Always");
+    let run = |args: &[&str]| {
+        f.command()
+            .env("HOME", &f.root)
+            .env("USERPROFILE", &f.root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_matches(run(&["lib.rs"]), vec![user]);
+    // Started in the home directory itself, --no-user drops its rules too.
+    assert_matches(run(&["--no-user", "lib.rs"]), vec![]);
 }
 
 #[test]
 fn output_is_ordered_by_precedence() {
     let f = Fixture::new();
-    let global = f.rule(&f.home, "global.md", "Always");
+    let user = f.rule(&f.home, "user.md", "Always");
     let ancestor = f.rule(&f.base, "ancestor.md", "Always");
     let root_a = f.rule(&f.root, "a-always.md", "Always");
     let root_b = f.rule(
@@ -380,9 +399,7 @@ fn output_is_ordered_by_precedence() {
     // the working directory. The winning rule is printed last.
     assert_ordered(
         f.run(&["src/api/handler.rs"]),
-        &[
-            global, ancestor, root_a, root_b, nested, specific, important,
-        ],
+        &[user, ancestor, root_a, root_b, nested, specific, important],
     );
 }
 

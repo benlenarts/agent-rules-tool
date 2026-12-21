@@ -3,8 +3,9 @@
 //! Rule directories are found by walking up from each target, the way Claude
 //! Code loads `.claude/rules/` and AGENTS.md picks the closest file: nested
 //! scopes below the discovery root, the root itself, and ancestors above it
-//! (stopping before the filesystem root). The user-level directory is only
-//! ever read as the global scope, never as an ancestor.
+//! (stopping before the filesystem root). `~/.agents/rules/` always holds
+//! user-level rules, wherever it is, and is never read as an ancestor or as
+//! the root scope; only `Scopes::user` controls it.
 
 use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
@@ -17,10 +18,10 @@ use std::path::{Component, Path, PathBuf};
 
 /// Which rule scopes take part in a match.
 pub(super) struct Scopes<'a> {
-    /// The user's home directory, whose `.agents/rules/` is the global scope.
+    /// The user's home directory, whose `.agents/rules/` holds user-level rules.
     pub home: Option<&'a Path>,
-    /// Read the global scope.
-    pub global: bool,
+    /// Read user-level rules from the home directory.
+    pub user: bool,
     /// Read scopes between the discovery root and each target.
     pub nested: bool,
     /// Read scopes above the discovery root.
@@ -104,7 +105,7 @@ pub(super) fn match_paths(
     let home = scopes.home.map(resolve_path).transpose()?;
 
     let mut found = Found::default();
-    if let Some(home) = home.as_deref().filter(|_| scopes.global) {
+    if let Some(home) = home.as_deref().filter(|_| scopes.user) {
         // User-level patterns are relative to the discovery root, as Claude
         // Code resolves `~/.claude/rules/` against the working directory.
         let all_targets: Vec<_> = targets.iter().collect();
@@ -132,7 +133,7 @@ pub(super) fn match_paths(
         }
     }
     for (scope, scoped_targets) in project_scopes {
-        // Deeper scopes are closer to the working directory. Global rules
+        // Deeper scopes are closer to the working directory. User-level rules
         // (proximity 0) come before every project scope.
         let proximity = 1 + scope.components().count();
         found.scan(
