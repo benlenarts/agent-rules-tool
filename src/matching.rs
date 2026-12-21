@@ -4,9 +4,8 @@ use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 struct Target {
@@ -24,14 +23,15 @@ impl Target {
     }
 }
 
-pub(super) fn run(
-    root: Option<&Path>,
-    no_global: bool,
-    no_nested: bool,
+/// Match rules for caller-provided absolute paths without consulting the
+/// process environment or writing command output.
+pub(super) fn match_paths(
+    root: &Path,
+    global_scope: Option<&Path>,
+    include_nested: bool,
     paths: &[PathBuf],
-) -> Result<u8, Error> {
-    let cwd = env::current_dir()?;
-    let root = resolve_path(&cwd.join(root.unwrap_or(&cwd)))?;
+) -> Result<Vec<PathBuf>, Error> {
+    let root = resolve_path(root)?;
     if !root.is_dir() {
         return Err(Error::InvalidInput(format!(
             "discovery root is not a directory: {}",
@@ -42,7 +42,7 @@ pub(super) fn run(
     let targets = paths
         .iter()
         .map(|path| {
-            let path = resolve_path(&cwd.join(path))?;
+            let path = resolve_path(path)?;
             if !path.starts_with(&root) {
                 return Err(Error::InvalidInput(format!(
                     "target is outside discovery root: {}",
@@ -57,11 +57,11 @@ pub(super) fn run(
         .collect::<Result<Vec<_>, Error>>()?;
 
     let mut matched = BTreeSet::new();
-    if !no_global && let Some(home) = env::home_dir() {
-        let home = resolve_path(&cwd.join(home))?;
+    if let Some(global_scope) = global_scope {
+        let global_scope = resolve_path(global_scope)?;
         let global_targets: Vec<_> = targets.iter().collect();
         match_scope(
-            &home.join(".agents/rules"),
+            &global_scope.join(".agents/rules"),
             &root,
             &global_targets,
             &mut matched,
@@ -73,7 +73,7 @@ pub(super) fn run(
     let mut scopes: BTreeMap<PathBuf, Vec<&Target>> = BTreeMap::new();
     for target in &targets {
         scopes.entry(root.clone()).or_default().push(target);
-        if !no_nested {
+        if include_nested {
             for scope in target.containing_dir().ancestors() {
                 if scope == root {
                     break;
@@ -91,13 +91,8 @@ pub(super) fn run(
         )?;
     }
 
-    // Validate every discovered rule before writing any stdout. Emit paths
-    // only, in deterministic order, rather than a partial match on failure.
-    let mut stdout = io::stdout().lock();
-    for path in matched {
-        writeln!(stdout, "{}", path.display())?;
-    }
-    Ok(0)
+    // Return the entire validated, sorted result or an error; no partial match.
+    Ok(matched.into_iter().collect())
 }
 
 // Resolve relative paths and existing symlinks, retaining nonexistent suffixes.

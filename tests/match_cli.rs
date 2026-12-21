@@ -230,6 +230,13 @@ fn malformed_rule_or_glob_is_atomic() {
     f.rule(&f.root, "a-good.md", "Always");
     let invalid = f.rule(&f.root, "z-bad.md", "---\ntrigger: unknown\n---\n");
     assert_failure(f.run(&["."]), "z-bad.md");
+    let without_logging = f
+        .command()
+        .env("RUST_LOG", "off")
+        .arg(".")
+        .output()
+        .unwrap();
+    assert_failure(without_logging, "z-bad.md");
     fs::write(&invalid, "---\ntrigger: auto\npaths: ['broken[']\n---\n").unwrap();
     assert_failure(f.run(&["."]), "z-bad.md");
     fs::write(&invalid, "---\ntrigger: [\n---\n").unwrap();
