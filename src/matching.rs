@@ -5,7 +5,9 @@
 //! scopes below the discovery root, the root itself, and ancestors above it
 //! (stopping before the filesystem root). `~/.agents/rules/` always holds
 //! user-level rules and is never read as an ancestor, a descendant or the
-//! root scope; only `Scopes::user` controls it.
+//! root scope; only `Scopes::user` controls it. Every scope's patterns,
+//! the user scope's included, are relative to the directory holding its
+//! `.agents/`.
 
 use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
@@ -117,11 +119,14 @@ pub(super) fn match_paths(
             None
         }
     };
+    let root_depth = root.components().count() as isize;
     if let Some(home) = home.as_deref().filter(|_| scopes.user) {
-        // User-level patterns are relative to the discovery root, as Claude
-        // Code resolves `~/.claude/rules/` against the working directory.
+        // User-level patterns are relative to the home directory, like any
+        // scope's, so path rules only select files under it. Always rules
+        // apply to every target.
         let all_targets: Vec<_> = targets.iter().collect();
-        found.scan(&home.join(".agents/rules"), &root, 0, 0, &all_targets);
+        let offset = home.components().count() as isize - root_depth;
+        found.scan(&home.join(".agents/rules"), home, offset, 0, &all_targets);
     }
 
     // Each rule directory is read once, for every target it is an ancestor of.
@@ -149,7 +154,7 @@ pub(super) fn match_paths(
         // (proximity 0) come before every project scope.
         let depth = scope.components().count();
         // Negative for ancestors, positive for descendants.
-        let offset = depth as isize - root.components().count() as isize;
+        let offset = depth as isize - root_depth;
         found.scan(
             &scope.join(".agents/rules"),
             &scope,
@@ -408,10 +413,8 @@ impl Rule {
             Activation::Auto { globs, positives } => targets
                 .iter()
                 .filter_map(|target| {
-                    let relative = target
-                        .path
-                        .strip_prefix(scope)
-                        .expect("target is within scope");
+                    // A target outside the home directory is outside the user scope.
+                    let relative = target.path.strip_prefix(scope).ok()?;
                     // A directory target is matched as a file inside it, so
                     // only patterns covering the directory apply; its
                     // contents are never read.

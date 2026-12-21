@@ -99,11 +99,7 @@ fn assert_failure(output: Output, diagnostic: &str) {
 #[test]
 fn discovery_scope_flags_and_target_union() {
     let f = Fixture::new();
-    let user = f.rule(
-        &f.home,
-        "user.md",
-        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
-    );
+    let user = f.rule(&f.home, "user.md", "Always");
     let root = f.rule(&f.root, "sub/root.md", "Always");
     let rust = f.rule(
         &f.root,
@@ -336,12 +332,10 @@ fn home_above_root_is_only_controlled_by_no_user() {
     let f = Fixture::new();
     // Make the user's home an ancestor of the project.
     let home = f.base.clone();
-    // As a user-level rule this is relative to the discovery root, so it matches
-    // `lib.rs`; read as an ancestor it would match `project/lib.rs` instead.
     let user = f.rule(
         &home,
         "user.md",
-        "---\ntrigger: auto\npaths: [\"/lib.rs\"]\n---\n",
+        "---\ntrigger: auto\npaths: [\"/project/lib.rs\"]\n---\n",
     );
     let run = |args: &[&str]| {
         f.command()
@@ -601,4 +595,85 @@ fn unusable_home_is_a_warning_not_a_failure() {
     assert_warning(&output, "dangling-home");
     assert_matches(output, vec![rule.clone()]);
     assert_matches(run(&["--no-user", "x.rs"]), vec![rule]);
+}
+
+#[test]
+fn user_path_rules_are_relative_to_home() {
+    let f = Fixture::new();
+    // Make the user's home an ancestor of the project.
+    let home = f.base.clone();
+    let any_rust = f.rule(
+        &home,
+        "any-rust.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
+    );
+    let project_src = f.rule(
+        &home,
+        "project-src.md",
+        "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
+    );
+    // Relative to the home directory, not to the discovery root.
+    f.rule(
+        &home,
+        "src.md",
+        "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
+    );
+    let run = |args: &[&str]| {
+        f.command()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let expected = vec![any_rust.clone(), project_src];
+    assert_matches(run(&["src/main.rs"]), expected.clone());
+    // The discovery root does not move them.
+    fs::create_dir_all(f.root.join("src")).unwrap();
+    assert_matches(run(&["--root", "src", "src/main.rs"]), expected);
+    assert_matches(run(&["lib.rs"]), vec![any_rust]);
+}
+
+#[test]
+fn user_path_rules_do_not_match_outside_home() {
+    let f = Fixture::new();
+    // The fixture's home is a sibling of the project.
+    let always = f.rule(&f.home, "always.md", "Always");
+    f.rule(
+        &f.home,
+        "any-rust.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
+    );
+    assert_matches(f.run(&["src/main.rs"]), vec![always]);
+}
+
+#[test]
+fn user_specificity_is_measured_from_the_root() {
+    let f = Fixture::new();
+    let home = f.base.clone();
+    let user = f.rule(
+        &home,
+        "user.md",
+        "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
+    );
+    let rust = f.rule(
+        &f.root,
+        "rust.md",
+        "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
+    );
+    let api = f.rule(
+        &f.root,
+        "api.md",
+        "---\ntrigger: auto\npaths: [\"src/api/**\"]\n---\n",
+    );
+    // `project/src/**` in ~ covers what `src/**` would cover at the root.
+    assert_ordered(
+        f.command()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .arg("src/api/a.rs")
+            .output()
+            .unwrap(),
+        &[rust, user, api],
+    );
 }

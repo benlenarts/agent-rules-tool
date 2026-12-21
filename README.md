@@ -98,9 +98,10 @@ the discovery root.
 
 Rules with `trigger: always` (including missing triggers) apply within
 their scope. Rules with `trigger: auto` apply on Gitignore-style path
-matches relative to their owning directory, or relative to the discovery
-root for user-level rules, so user-level path rules only match reliably when
-the root is your project root (see Agent integration). The closest decision
+matches relative to the directory that holds their `.agents/`; for
+user-level rules that is your home directory, so `**/*.rs` in
+`~/.agents/rules/` matches Rust files anywhere under `~` but not outside it
+(always rules apply everywhere). The closest decision
 wins: `!src/gen/**` excludes files that `src/**` includes. A directory target
 matches the patterns that match any file directly inside it (`src/`,
 `src/**`, `src/*`); its contents are never read, so negations below it, such
@@ -132,9 +133,9 @@ rule files whose contents are not already in your context.
 If it prints warnings, tell the user which rules were skipped.
 ```
 
-Passing `--root` anchors user-level path rules to the workspace, like Claude
-Code's working directory, so the result does not depend on where the agent's
-shell happens to be.
+Passing `--root` makes the result independent of where the agent's shell
+happens to be: rule directories below the workspace root are found, and
+targets anywhere in the workspace are accepted.
 
 ### Migrate
 
