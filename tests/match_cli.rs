@@ -565,6 +565,24 @@ fn rules_reached_through_several_links_are_listed_once() {
 
 #[cfg(unix)]
 #[test]
+fn a_rule_found_twice_in_one_scope_is_listed_by_its_shortest_path() {
+    let f = Fixture::new();
+    // `z/` sorts after `rule.md`, `a/` before it.
+    let rule = f.rule(&f.root, "rule.md", "Always");
+    let rules = f.root.join(".agents/rules");
+    std::os::unix::fs::symlink("..", rules.join("z")).unwrap();
+    std::os::unix::fs::symlink(".", rules.join("a")).unwrap();
+    let output = f.run(&["x.rs"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("warning:")),
+        "stderr: {stderr}"
+    );
+    assert_ordered(output, &[rule]);
+}
+
+#[cfg(unix)]
+#[test]
 fn unusable_home_is_a_warning_not_a_failure() {
     let mut f = Fixture::new();
     let rule = f.rule(&f.root, "rule.md", "Always");

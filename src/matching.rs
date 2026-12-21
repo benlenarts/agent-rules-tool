@@ -14,10 +14,11 @@ use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
 
 /// Which rule scopes take part in a match.
 pub(super) struct Scopes<'a> {
@@ -241,10 +242,7 @@ impl Found {
         proximity: usize,
         targets: &[&Target],
     ) {
-        let mut files = Vec::new();
-        self.collect_rule_files(rules_dir, &mut HashSet::new(), &mut files);
-        files.sort();
-        for path in files {
+        for path in self.collect_rule_files(rules_dir) {
             let rule = match Rule::load(&path) {
                 Ok(rule) => rule,
                 Err(warning) => {
@@ -279,53 +277,38 @@ impl Found {
             let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             let candidate = (precedence, path);
             let entry = self.matched.entry(key).or_insert_with(|| candidate.clone());
-            if candidate > *entry {
+            // On a tie, the shortest path is the most direct one.
+            let shorter = candidate.1.components().count() < entry.1.components().count();
+            if candidate.0 > entry.0 || (candidate.0 == entry.0 && shorter) {
                 *entry = candidate;
             }
         }
     }
 
     // Collect Markdown files recursively, following directory symlinks as
-    // `lint` does (a shared rules folder is a common setup). Each real
-    // directory is read once, so link cycles terminate.
-    fn collect_rule_files(
-        &mut self,
-        directory: &Path,
-        visited: &mut HashSet<PathBuf>,
-        files: &mut Vec<PathBuf>,
-    ) {
-        let canonical = match fs::canonicalize(directory) {
-            Ok(canonical) => canonical,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => {
-                self.skip(describe(directory, err));
-                return;
-            }
-        };
-        if !canonical.is_dir() || !visited.insert(canonical) {
-            return;
-        }
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(err) => {
-                self.skip(describe(directory, err));
-                return;
-            }
-        };
-        for entry in entries {
-            let path = match entry {
-                Ok(entry) => entry.path(),
-                Err(err) => {
-                    self.skip(describe(directory, err));
-                    continue;
+    // `lint` does (a shared rules folder is a common setup). A link back to
+    // an enclosing directory is not followed again.
+    fn collect_rule_files(&mut self, directory: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(directory).follow_links(true) {
+            match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if entry.file_type().is_file() && path.extension().is_some_and(|e| e == "md") {
+                        files.push(entry.into_path());
+                    }
                 }
-            };
-            if path.is_dir() {
-                self.collect_rule_files(&path, visited, files);
-            } else if path.extension().is_some_and(|ext| ext == "md") && path.is_file() {
-                files.push(path);
+                // The directory a link loops back to is already being walked.
+                Err(err) if err.loop_ancestor().is_some() => {}
+                // No rule directory means no rules, and a dangling link holds
+                // none either.
+                Err(err)
+                    if err.io_error().map(io::Error::kind) == Some(io::ErrorKind::NotFound) => {}
+                Err(err) => self.skip(err.to_string()),
             }
         }
+        files.sort();
+        files
     }
 }
 
