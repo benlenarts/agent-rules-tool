@@ -46,13 +46,13 @@ pub enum Commands {
         #[arg(long)]
         root: Option<PathBuf>,
 
-        /// Exclude user-level rules in ~/.agents/rules, wherever home is
+        /// Exclude user-level rules in ~/.agents/rules
         #[arg(long)]
         no_user: bool,
 
         /// Exclude rule directories below the discovery root (except ~, see --no-user)
-        #[arg(long)]
-        no_nested: bool,
+        #[arg(long, alias = "no-nested")]
+        no_descendants: bool,
 
         /// Exclude rule directories above the discovery root (except ~, see --no-user)
         #[arg(long)]

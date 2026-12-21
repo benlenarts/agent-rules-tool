@@ -46,10 +46,10 @@ async fn run(cli: Cli) -> Result<u8, agent_rules_tool::Error> {
         Commands::Match {
             root,
             no_user,
-            no_nested,
+            no_descendants,
             no_ancestors,
             paths,
-        } => run_match(root, no_user, no_nested, no_ancestors, paths),
+        } => run_match(root, no_user, no_descendants, no_ancestors, paths),
         Commands::Migrate {
             from,
             directory,
@@ -131,7 +131,7 @@ async fn run_lint(
 fn run_match(
     root: Option<PathBuf>,
     no_user: bool,
-    no_nested: bool,
+    no_descendants: bool,
     no_ancestors: bool,
     paths: Vec<PathBuf>,
 ) -> Result<u8, agent_rules_tool::Error> {
@@ -143,7 +143,7 @@ fn run_match(
     let scopes = matching::Scopes {
         home: home.as_deref(),
         user: !no_user,
-        nested: !no_nested,
+        descendants: !no_descendants,
         ancestors: !no_ancestors,
     };
     let matches = matching::match_paths(&root, &scopes, &paths)?;

@@ -1,11 +1,11 @@
 //! Discover and match scoped rules for the CLI without traversing the project.
 //!
 //! Rule directories are found by walking up from each target, the way Claude
-//! Code loads `.claude/rules/` and AGENTS.md picks the closest file: nested
+//! Code loads `.claude/rules/` and AGENTS.md picks the closest file: descendant
 //! scopes below the discovery root, the root itself, and ancestors above it
 //! (stopping before the filesystem root). `~/.agents/rules/` always holds
-//! user-level rules, wherever it is, and is never read as an ancestor or as
-//! the root scope; only `Scopes::user` controls it.
+//! user-level rules and is never read as an ancestor, a descendant or the
+//! root scope; only `Scopes::user` controls it.
 
 use agent_rules_tool::parse::parse_rule;
 use agent_rules_tool::{Error, LintOptions, Severity, lint_string};
@@ -22,8 +22,8 @@ pub(super) struct Scopes<'a> {
     pub home: Option<&'a Path>,
     /// Read user-level rules from the home directory.
     pub user: bool,
-    /// Read scopes between the discovery root and each target.
-    pub nested: bool,
+    /// Read scopes below the discovery root, between it and each target.
+    pub descendants: bool,
     /// Read scopes above the discovery root.
     pub ancestors: bool,
 }
@@ -119,7 +119,7 @@ pub(super) fn match_paths(
             let include = if scope == root {
                 true
             } else if scope.starts_with(&root) {
-                scopes.nested
+                scopes.descendants
             } else {
                 // As Claude Code does for CLAUDE.md, skip the filesystem root.
                 scopes.ancestors && scope.parent().is_some()

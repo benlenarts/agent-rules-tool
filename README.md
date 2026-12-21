@@ -76,19 +76,21 @@ agent-rules-tool match --root /path/to/project /path/to/project
 * `--root`: discovery root (defaults to the current working directory).
   Relative targets are still resolved from the current working directory.
 * `--no-user`: skip user-level rules in `~/.agents/rules/`.
-* `--no-nested`: skip rule directories below the root; root rules still apply.
+* `--no-descendants` (alias `--no-nested`): skip rule directories below the
+  root; root rules still apply.
 * `--no-ancestors`: skip rule directories above the root.
 
-`~/.agents/rules/` always holds user-level rules, wherever your home is, and
-only `--no-user` controls it. So with a project under `~`, `--no-ancestors`
+`~/.agents/rules/` always holds user-level rules, and only `--no-user`
+controls it. So with a project under `~`, `--no-ancestors`
 still applies your user-level rules; and when the root is your home
 directory itself, `--no-user` skips its rules even though it is the root.
 
 For each target, the command walks up from the target's directory and
 reads `.agents/rules/` in every directory on the way, the way Claude Code
-loads `.claude/rules/`: nested directories below the root, the root itself,
+loads `.claude/rules/`: descendant directories below the root, the root itself,
 and ancestors above it, stopping before the filesystem root. Your home
-directory is never read as an ancestor or as the root (see `--no-user`).
+directory is never read as an ancestor, a descendant or the root (see
+`--no-user`).
 Markdown files are read recursively inside each rule directory, following
 symlinked folders. Nothing else in the project is traversed. New file paths
 are supported. Targets must be within the discovery root.

@@ -126,9 +126,10 @@ fn discovery_scope_flags_and_target_union() {
         vec![root.clone(), rust.clone(), nested.clone(), sibling],
     );
     assert_matches(
-        f.run(&["--no-nested", "src/main.rs"]),
+        f.run(&["--no-descendants", "src/main.rs"]),
         vec![user, root.clone(), rust.clone()],
     );
+    // `--no-nested` is kept as an alias of `--no-descendants`.
     assert_matches(
         f.run(&["--no-user", "--no-nested", "src/main.rs"]),
         vec![root, rust],
