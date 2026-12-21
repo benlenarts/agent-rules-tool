@@ -75,6 +75,17 @@ fn assert_ordered(output: Output, expected: &[PathBuf]) {
     assert_eq!(stdout_paths(output), expected);
 }
 
+/// Asserts that stderr warns about a skipped rule.
+fn assert_warning(output: &Output, diagnostic: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("warning:") && line.contains(diagnostic)),
+        "stderr: {stderr}"
+    );
+}
+
 fn assert_failure(output: Output, diagnostic: &str) {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "unexpected partial stdout");
@@ -391,22 +402,40 @@ fn symlinked_rule_directories_are_followed_once() {
 }
 
 #[test]
-fn malformed_rule_or_glob_is_atomic() {
+fn broken_rules_are_skipped_with_a_warning() {
     let f = Fixture::new();
-    f.rule(&f.root, "a-good.md", "Always");
-    let invalid = f.rule(&f.root, "z-bad.md", "---\ntrigger: unknown\n---\n");
-    assert_failure(f.run(&["."]), "z-bad.md");
+    let good = f.rule(&f.root, "a-good.md", "Always");
+    let broken = f.rule(&f.root, "z-bad.md", "---\ntrigger: unknown\n---\n");
+    let cases: [&[u8]; 4] = [
+        b"---\ntrigger: unknown\n---\n",
+        b"---\ntrigger: auto\npaths: ['broken[']\n---\n",
+        b"---\ntrigger: [\n---\n",
+        b"\xff\xfe not UTF-8",
+    ];
+    for content in cases {
+        fs::write(&broken, content).unwrap();
+        let output = f.run(&["."]);
+        assert_warning(&output, "z-bad.md");
+        assert_matches(output, vec![good.clone()]);
+    }
+    // Warnings stay visible when tracing is turned off.
     let without_logging = f
         .command()
         .env("RUST_LOG", "off")
         .arg(".")
         .output()
         .unwrap();
-    assert_failure(without_logging, "z-bad.md");
-    fs::write(&invalid, "---\ntrigger: auto\npaths: ['broken[']\n---\n").unwrap();
-    assert_failure(f.run(&["."]), "z-bad.md");
-    fs::write(&invalid, "---\ntrigger: [\n---\n").unwrap();
-    assert_failure(f.run(&["."]), "z-bad.md");
+    assert_warning(&without_logging, "z-bad.md");
+}
+
+#[test]
+fn broken_ancestor_rule_does_not_break_projects_below_it() {
+    let f = Fixture::new();
+    f.rule(&f.base, "broken.md", "---\ntrigger: unknown\n---\n");
+    let good = f.rule(&f.root, "good.md", "Always");
+    let output = f.run(&["main.rs"]);
+    assert_warning(&output, "broken.md");
+    assert_matches(output, vec![good]);
 }
 
 #[test]

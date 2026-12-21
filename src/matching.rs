@@ -57,16 +57,26 @@ struct Precedence {
     proximity: usize,
 }
 
+/// The outcome of a match.
+pub(super) struct Matches {
+    /// Applicable rules, ordered from lowest to highest precedence, so the
+    /// rule that wins a conflict is read last.
+    pub rules: Vec<PathBuf>,
+    /// One message per rule file or rule directory that could not be used.
+    /// A broken rule is skipped rather than failing the whole match, so one
+    /// bad file (say, in an ancestor directory) cannot hide every other rule.
+    pub warnings: Vec<String>,
+}
+
 /// Match rules for caller-provided absolute paths without consulting the
 /// process environment or writing command output.
 ///
-/// The result is ordered from lowest to highest precedence, so the rule that
-/// wins a conflict is read last.
+/// Errors are reserved for invalid input: a bad root or target.
 pub(super) fn match_paths(
     root: &Path,
     scopes: &Scopes<'_>,
     paths: &[PathBuf],
-) -> Result<Vec<PathBuf>, Error> {
+) -> Result<Matches, Error> {
     let root = resolve_path(root)?;
     if !root.is_dir() {
         return Err(Error::InvalidInput(format!(
@@ -93,18 +103,12 @@ pub(super) fn match_paths(
         .collect::<Result<Vec<_>, Error>>()?;
     let home = scopes.home.map(resolve_path).transpose()?;
 
-    let mut matched = BTreeMap::new();
+    let mut found = Found::default();
     if let Some(home) = home.as_deref().filter(|_| scopes.global) {
         // User-level patterns are relative to the discovery root, as Claude
         // Code resolves `~/.claude/rules/` against the working directory.
         let all_targets: Vec<_> = targets.iter().collect();
-        match_scope(
-            &home.join(".agents/rules"),
-            &root,
-            0,
-            &all_targets,
-            &mut matched,
-        )?;
+        found.scan(&home.join(".agents/rules"), &root, 0, &all_targets);
     }
 
     // Each rule directory is read once, for every target it is an ancestor of.
@@ -131,19 +135,20 @@ pub(super) fn match_paths(
         // Deeper scopes are closer to the working directory. Global rules
         // (proximity 0) come before every project scope.
         let proximity = 1 + scope.components().count();
-        match_scope(
+        found.scan(
             &scope.join(".agents/rules"),
             &scope,
             proximity,
             &scoped_targets,
-            &mut matched,
-        )?;
+        );
     }
 
-    // Return the entire validated, ordered result or an error; no partial match.
-    let mut ordered: Vec<_> = matched.into_iter().collect();
+    let mut ordered: Vec<_> = found.matched.into_iter().collect();
     ordered.sort_by(|(a_path, a), (b_path, b)| a.cmp(b).then_with(|| a_path.cmp(b_path)));
-    Ok(ordered.into_iter().map(|(path, _)| path).collect())
+    Ok(Matches {
+        rules: ordered.into_iter().map(|(path, _)| path).collect(),
+        warnings: found.warnings,
+    })
 }
 
 // Resolve relative paths and existing symlinks, retaining nonexistent suffixes.
@@ -178,66 +183,90 @@ fn resolve_path(path: &Path) -> Result<PathBuf, Error> {
     Ok(resolved)
 }
 
+fn describe(path: &Path, err: impl std::fmt::Display) -> String {
+    format!("{}: {err}", path.display())
+}
+
 fn path_error(path: &Path, err: impl std::fmt::Display) -> Error {
-    Error::InvalidInput(format!("{}: {err}", path.display()))
+    Error::InvalidInput(describe(path, err))
 }
 
-// Collect Markdown files recursively, following directory symlinks as `lint`
-// does (a shared rules folder is a common setup). Each real directory is read
-// once, so link cycles terminate.
-fn rule_files(directory: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut files = Vec::new();
-    collect_rule_files(directory, &mut HashSet::new(), &mut files)?;
-    files.sort();
-    Ok(files)
+/// Matched rules and warnings, accumulated across scopes.
+#[derive(Default)]
+struct Found {
+    matched: BTreeMap<PathBuf, Precedence>,
+    warnings: Vec<String>,
 }
 
-fn collect_rule_files(
-    directory: &Path,
-    visited: &mut HashSet<PathBuf>,
-    files: &mut Vec<PathBuf>,
-) -> Result<(), Error> {
-    let canonical = match fs::canonicalize(directory) {
-        Ok(canonical) => canonical,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(path_error(directory, err)),
-    };
-    if !canonical.is_dir() || !visited.insert(canonical) {
-        return Ok(());
-    }
-    let entries = fs::read_dir(directory).map_err(|err| path_error(directory, err))?;
-    for entry in entries {
-        let path = entry.map_err(|err| path_error(directory, err))?.path();
-        if path.is_dir() {
-            collect_rule_files(&path, visited, files)?;
-        } else if path.extension().is_some_and(|ext| ext == "md") && path.is_file() {
-            files.push(path);
+impl Found {
+    /// Match every rule in one rule directory against the targets in its scope.
+    fn scan(&mut self, rules_dir: &Path, scope: &Path, proximity: usize, targets: &[&Target]) {
+        let mut files = Vec::new();
+        self.collect_rule_files(rules_dir, &mut HashSet::new(), &mut files);
+        files.sort();
+        for path in files {
+            let rule = match Rule::load(&path) {
+                Ok(rule) => rule,
+                Err(warning) => {
+                    self.warnings.push(warning);
+                    continue;
+                }
+            };
+            let Some(specificity) = rule.specificity(scope, targets) else {
+                continue;
+            };
+            let precedence = Precedence {
+                priority: rule.priority,
+                specificity,
+                proximity,
+            };
+            let entry = self.matched.entry(path).or_insert(precedence);
+            *entry = (*entry).max(precedence);
         }
     }
-    Ok(())
-}
 
-fn match_scope(
-    rules_dir: &Path,
-    scope: &Path,
-    proximity: usize,
-    targets: &[&Target],
-    matched: &mut BTreeMap<PathBuf, Precedence>,
-) -> Result<(), Error> {
-    for path in rule_files(rules_dir)? {
-        let rule = Rule::load(&path)?;
-        let Some(specificity) = rule.specificity(scope, targets) else {
-            continue;
+    // Collect Markdown files recursively, following directory symlinks as
+    // `lint` does (a shared rules folder is a common setup). Each real
+    // directory is read once, so link cycles terminate.
+    fn collect_rule_files(
+        &mut self,
+        directory: &Path,
+        visited: &mut HashSet<PathBuf>,
+        files: &mut Vec<PathBuf>,
+    ) {
+        let canonical = match fs::canonicalize(directory) {
+            Ok(canonical) => canonical,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                self.warnings.push(describe(directory, err));
+                return;
+            }
         };
-        let precedence = Precedence {
-            priority: rule.priority,
-            specificity,
-            proximity,
+        if !canonical.is_dir() || !visited.insert(canonical) {
+            return;
+        }
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.warnings.push(describe(directory, err));
+                return;
+            }
         };
-        let entry = matched.entry(path).or_insert(precedence);
-        *entry = (*entry).max(precedence);
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(err) => {
+                    self.warnings.push(describe(directory, err));
+                    continue;
+                }
+            };
+            if path.is_dir() {
+                self.collect_rule_files(&path, visited, files);
+            } else if path.extension().is_some_and(|ext| ext == "md") && path.is_file() {
+                files.push(path);
+            }
+        }
     }
-    Ok(())
 }
 
 /// How a rule is activated by file access. Manual rules and discovery drafts
@@ -255,9 +284,10 @@ struct Rule {
 
 impl Rule {
     /// Read and lint one rule file. Any lint error, or an invalid glob even in
-    /// an inactive rule, is an error rather than a silently skipped rule.
-    fn load(path: &Path) -> Result<Self, Error> {
-        let content = fs::read_to_string(path).map_err(|err| path_error(path, err))?;
+    /// an inactive rule, makes the rule unusable; the error is the warning to
+    /// report for it.
+    fn load(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path).map_err(|err| describe(path, err))?;
         let options = LintOptions {
             filename_hint: path
                 .file_stem()
@@ -265,7 +295,7 @@ impl Rule {
                 .map(str::to_string),
             ..Default::default()
         };
-        let report = lint_string(&content, &options).map_err(|err| path_error(path, err))?;
+        let report = lint_string(&content, &options).map_err(|err| describe(path, err))?;
         let errors = report
             .violations
             .iter()
@@ -273,11 +303,11 @@ impl Rule {
             .map(|v| format!("{}: {} ({})", v.field, v.message, v.spec_ref))
             .collect::<Vec<_>>();
         if !errors.is_empty() {
-            return Err(path_error(path, errors.join("; ")));
+            return Err(describe(path, errors.join("; ")));
         }
 
         let frontmatter = parse_rule(&content)
-            .map_err(|err| path_error(path, err))?
+            .map_err(|err| describe(path, err))?
             .frontmatter;
         let mut builder = GitignoreBuilder::new(".");
         builder.allow_unclosed_class(false);
@@ -290,9 +320,9 @@ impl Rule {
             let pattern = pattern.as_str().expect("validated by embedded schema");
             builder
                 .add_line(Some(path.to_path_buf()), pattern)
-                .map_err(|err| path_error(path, err))?;
+                .map_err(|err| describe(path, err))?;
         }
-        let globs = builder.build().map_err(|err| path_error(path, err))?;
+        let globs = builder.build().map_err(|err| describe(path, err))?;
 
         let discovery = frontmatter
             .get("discovery")

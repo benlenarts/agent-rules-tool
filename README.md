@@ -100,9 +100,10 @@ Results are deduplicated, one absolute rule path per line on stdout,
 ordered from lowest to highest precedence per the spec's conflict rules:
 `priority`, then the more specific path, then closeness to the target, with
 global rules first. When rules conflict, the last one wins. No matches is
-successful with empty stdout. An invalid rule or pattern in any scope read,
-including an ancestor, fails the command with a diagnostic on stderr and no
-partial results.
+successful with empty stdout. A rule that cannot be read, fails linting or
+has an invalid pattern is skipped with a `warning:` line on stderr, so one
+broken file (for example in an ancestor directory) does not hide every other
+rule. An invalid root or target fails the command with no output.
 
 #### Agent integration
 
@@ -112,6 +113,7 @@ Add this instruction to your `AGENTS.md`:
 Before working with any file, run `agent-rules-tool match`
 with the relevant file paths. Read and apply the returned
 rule files whose contents are not already in your context.
+If it prints warnings, tell the user which rules were skipped.
 ```
 
 ### Migrate

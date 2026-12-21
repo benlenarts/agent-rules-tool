@@ -147,9 +147,14 @@ fn run_match(
         ancestors: !no_ancestors,
     };
     let matches = matching::match_paths(&root, &scopes, &paths)?;
+    for warning in &matches.warnings {
+        // Like the command-failure message, skipped rules must stay visible
+        // even when tracing is disabled.
+        eprintln!("warning: skipping {warning}");
+    }
 
     let mut stdout = io::stdout().lock();
-    for path in matches {
+    for path in matches.rules {
         match writeln!(stdout, "{}", path.display()) {
             Ok(()) => {}
             // A reader that stops early (`| head`) is not a failure.
