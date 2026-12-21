@@ -62,6 +62,85 @@ agent-rules-tool lint --severity warn --report report.yaml
   agentic guidance). Missing `paths`/`keywords` on `trigger: auto` is a
   warning in discovery mode and an error once the rule is finalized.
 
+### Match
+
+List the absolute paths of rules applicable to one or more files or directories:
+
+```bash
+agent-rules-tool match .
+agent-rules-tool match src/main.rs src/lib.rs
+agent-rules-tool match --no-user src/main.rs
+agent-rules-tool match --root /path/to/project /path/to/project
+```
+
+* `--root`: discovery root (defaults to the current working directory).
+  Relative targets are still resolved from the current working directory.
+* `--no-user`: skip user-level rules in `~/.agents/rules/`.
+* `--no-descendants` (alias `--no-nested`): skip rule directories below the
+  root; root rules still apply.
+* `--no-ancestors`: skip rule directories above the root.
+
+`~/.agents/rules/` always holds user-level rules, and only `--no-user`
+controls it. So with a project under `~`, `--no-ancestors`
+still applies your user-level rules; and when the root is your home
+directory itself, `--no-user` skips its rules even though it is the root.
+
+For each target, the command walks up from the target's directory and
+reads `.agents/rules/` in every directory on the way, the way Claude Code
+loads `.claude/rules/`: descendant directories below the root, the root itself,
+and ancestors above it, stopping before the filesystem root. Your home
+directory is never read as an ancestor, a descendant or the root (see
+`--no-user`).
+Markdown files are read recursively inside each rule directory, following
+symlinked folders. Nothing else in the project is traversed. New paths are
+supported; end a new directory with `/` (`newdir/`). Targets must be within
+the discovery root.
+
+Rules with `trigger: always` (including missing triggers) apply within
+their scope. Rules with `trigger: auto` apply on Gitignore-style path
+matches relative to the directory that holds their `.agents/`. For
+user-level rules that is your home directory, and floating patterns
+(no slash except a trailing one, or a leading `**/`: `*.rs`, `**/*.rs`,
+`target/`) also match the absolute path of files outside `~`, so they work
+in any workspace. Anchored user-level patterns such as `src/**` or
+`!src/gen/**` only select files under `~`, so each one gets a
+`warning:` line; start it with `**/` to match anywhere. The closest decision
+wins: `!src/gen/**` excludes files that `src/**` includes. A directory target
+matches the patterns that match any file directly inside it (`src/`,
+`src/**`, `src/*`); its contents are never read, so negations below it, such
+as `!src/gen/**`, are not taken into account.
+Manual rules and discovery drafts are excluded; keywords are not evaluated.
+
+Results are deduplicated (a rule reached through several symlinks is listed
+once), one absolute rule path per line on stdout, ordered from lowest to
+highest precedence per the spec's conflict rules: `priority`, then the more
+specific path, then closeness to the target, with user-level rules first;
+remaining ties are ordered by path.
+Specificity counts the literal leading path segments of the most specific
+matching pattern, measured from the root wherever the rule lives: `src/**`
+at the root and `**` in `src/.agents/rules/` are equally specific. When
+rules conflict, the last one wins. No matches is successful with empty
+stdout. A rule that cannot be read, fails linting or
+has an invalid pattern is skipped with a `warning:` line on stderr, so one
+broken file (for example in an ancestor directory) does not hide every other
+rule. An invalid root or target fails the command with no output.
+
+#### Agent integration
+
+Add this instruction to your `AGENTS.md`:
+
+```markdown
+Before working with any file, run
+`agent-rules-tool match --root <your workspace root>`
+with the relevant file paths. Read and apply the returned
+rule files whose contents are not already in your context.
+If it prints warnings, pass them on to the user.
+```
+
+Passing `--root` makes the result independent of where the agent's shell
+happens to be: rule directories below the workspace root are found, and
+targets anywhere in the workspace are accepted.
+
 ### Migrate
 
 By default, scans known tool-native rule directories and writes canonical

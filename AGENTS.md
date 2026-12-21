@@ -23,6 +23,7 @@ upstream revision and vendored file manifest.
 | `format.rs` | `RuleFormat` enum and auto-detection |
 | `migrate.rs` | Per-tool field mapping and migration validation |
 | `discover.rs` | Known tool directory table |
+| `matching/` | CLI-only scoped rule discovery (`mod.rs`) and rule pattern matching (`rule.rs`) |
 | `walk.rs` | Recursive rule file discovery |
 | `io.rs` | Safe atomic file writes |
 | `cli.rs` | `clap` CLI definitions |
@@ -32,6 +33,9 @@ upstream revision and vendored file manifest.
 
 * Every lint violation carries a `spec_ref` citing the RFC or schema.
 * Use `tracing` (`error!`, `warn!`, `info!`) for diagnostics in the CLI.
+  Tracing writes to stderr, keeping stdout for command output. Exception:
+  `main.rs` prints command failures and `match` warnings with `eprintln!`,
+  so they stay visible when tracing is filtered out (`RUST_LOG=off`).
 * Library APIs accept strings; file I/O is CLI-only.
 * Default lint target: `.agents/rules/`. Default migrate output: `.agents/rules/`.
 * Do not overwrite output files without `--force`.
@@ -137,15 +141,19 @@ this process:
 1. **Confirm with the user** before you add or change anything under
    `.github/workflows/`, or before you pin a third-party action not already
    listed in [`.agents/rules/workflow-sync.md`](.agents/rules/workflow-sync.md).
+
 2. The **user must confirm with the project maintainer** before the change
    lands. If the user is the maintainer, skip this step — but still follow
    steps 3–4 and 5.
+
 3. **Verify the latest version**: check the upstream repo releases/tags (or
    action major) and pick a current pin. Prefer Node 24–compatible actions
    when GitHub warns about Node 20 deprecation.
+
 4. **Confirm it is safe to include**: pin a tag or full commit SHA (not
    `@main`), use a trustworthy publisher, grant minimal job permissions, and
    note any supply-chain or runtime concerns for the user.
+
 5. **Allowed actions list**: updating the repo allowlist (Settings → Actions →
    **Allow select actions**, or `gh api …/selected-actions`) and the pattern
    list in `workflow-sync.md` requires **explicit user approval even when the

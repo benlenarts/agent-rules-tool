@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "agent-rules-tool",
-    about = "Lint and migrate agent rules per agent-rules-spec"
+    about = "Lint, match and migrate agent rules per agent-rules-spec"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -38,6 +38,29 @@ pub enum Commands {
         /// Write YAML lint report to this path
         #[arg(long)]
         report: Option<PathBuf>,
+    },
+
+    /// List rules applicable to one or more paths, lowest precedence first
+    Match {
+        /// Discovery root (default: current working directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+
+        /// Exclude user-level rules in ~/.agents/rules
+        #[arg(long)]
+        no_user: bool,
+
+        /// Exclude rule directories below the discovery root (except ~, see --no-user)
+        #[arg(long, alias = "no-nested")]
+        no_descendants: bool,
+
+        /// Exclude rule directories above the discovery root (except ~, see --no-user)
+        #[arg(long)]
+        no_ancestors: bool,
+
+        /// Files or directories to match (need not exist yet)
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
     },
 
     /// Migrate agent rule files between tool-native and canonical formats
