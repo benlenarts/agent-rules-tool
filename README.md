@@ -62,6 +62,48 @@ agent-rules-tool lint --severity warn --report report.yaml
   agentic guidance). Missing `paths`/`keywords` on `trigger: auto` is a
   warning in discovery mode and an error once the rule is finalized.
 
+### Match
+
+List the absolute paths of rules applicable to one or more files or directories:
+
+```bash
+agent-rules-tool match .
+agent-rules-tool match src/main.rs src/lib.rs
+agent-rules-tool match --no-global src/main.rs
+agent-rules-tool match --root /path/to/project /path/to/project
+```
+
+* `--root`: discovery root (defaults to the current working directory).
+  Relative targets are still resolved from the current working directory.
+* `--no-global`: skip rules under `~/.agents/rules/`.
+* `--no-nested`: skip nested project rule directories; root rules still apply.
+
+The command searches the root and the ancestor directories of each target
+for `.agents/rules/`, recursively reading Markdown files only inside those
+rule directories. Directory targets themselves are matched without walking
+their descendants. New file paths are supported. Targets must be within
+the discovery root.
+
+Rules with `trigger: always` (including missing triggers) apply within
+their scope. Rules with `trigger: auto` apply on Gitignore-style path
+matches relative to their owning directory, or relative to the discovery
+root for global rules. Manual rules and discovery drafts are excluded;
+keywords are not evaluated.
+
+Results are sorted and deduplicated, one absolute rule path per line on
+stdout. No matches is successful with empty stdout. Invalid rules or
+patterns fail with a diagnostic on stderr and no partial results.
+
+#### Agent integration
+
+Add this instruction to your `AGENTS.md`:
+
+```markdown
+Before working with any file, run `agent-rules-tool match`
+with the relevant file paths. Read and apply the returned
+rule files whose contents are not already in your context.
+```
+
 ### Migrate
 
 By default, scans known tool-native rule directories and writes canonical

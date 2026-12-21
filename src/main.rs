@@ -1,3 +1,5 @@
+mod matching;
+
 use agent_rules_tool::cli::{Cli, Commands, SeverityArg};
 use agent_rules_tool::format::RuleFormat;
 use agent_rules_tool::lint::{exceeds_threshold, lint_directory, lint_string};
@@ -9,6 +11,7 @@ use agent_rules_tool::spec::DEFAULT_LINT_DIR;
 use agent_rules_tool::{FileLintResult, LintOptions, Severity};
 use clap::Parser;
 use std::env;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing::{error, info, warn};
@@ -18,13 +21,15 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(io::stderr)
         .init();
 
     let cli = Cli::parse();
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            error!(error = %err, "command failed");
+            // Command failures must remain visible even when tracing is disabled.
+            eprintln!("command failed: {err}");
             ExitCode::from(1)
         }
     }
@@ -38,6 +43,12 @@ async fn run(cli: Cli) -> Result<u8, agent_rules_tool::Error> {
             severity,
             report,
         } => run_lint(directory, input_file, severity, report).await,
+        Commands::Match {
+            root,
+            no_global,
+            no_nested,
+            paths,
+        } => run_match(root, no_global, no_nested, paths),
         Commands::Migrate {
             from,
             directory,
@@ -114,6 +125,29 @@ async fn run_lint(
     }
 
     Ok(if failed { 1 } else { 0 })
+}
+
+fn run_match(
+    root: Option<PathBuf>,
+    no_global: bool,
+    no_nested: bool,
+    paths: Vec<PathBuf>,
+) -> Result<u8, agent_rules_tool::Error> {
+    let cwd = env::current_dir()?;
+    let root = cwd.join(root.unwrap_or_default());
+    let paths: Vec<_> = paths.into_iter().map(|path| cwd.join(path)).collect();
+    let global_scope = if no_global {
+        None
+    } else {
+        env::home_dir().map(|home| cwd.join(home))
+    };
+    let matches = matching::match_paths(&root, global_scope.as_deref(), !no_nested, &paths)?;
+
+    let mut stdout = io::stdout().lock();
+    for path in matches {
+        writeln!(stdout, "{}", path.display())?;
+    }
+    Ok(0)
 }
 
 async fn run_migrate(
