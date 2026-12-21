@@ -33,6 +33,8 @@ impl Fixture {
         path
     }
 
+    /// A `match` command run from the project root, with `home` as the home
+    /// directory.
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-rules-tool"));
         cmd.current_dir(&self.root)
@@ -329,43 +331,28 @@ fn ancestor_rules_apply_unless_disabled() {
 
 #[test]
 fn home_above_root_is_only_controlled_by_no_user() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     // Make the user's home an ancestor of the project.
-    let home = f.base.clone();
+    f.home = f.base.clone();
     let user = f.rule(
-        &home,
+        &f.home,
         "user.md",
         "---\ntrigger: auto\npaths: [\"/project/lib.rs\"]\n---\n",
     );
-    let run = |args: &[&str]| {
-        f.command()
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    assert_matches(run(&["lib.rs"]), vec![user.clone()]);
+    assert_matches(f.run(&["lib.rs"]), vec![user.clone()]);
     // Only --no-user controls the home directory, even above the root.
-    assert_matches(run(&["--no-ancestors", "lib.rs"]), vec![user]);
-    assert_matches(run(&["--no-user", "lib.rs"]), vec![]);
+    assert_matches(f.run(&["--no-ancestors", "lib.rs"]), vec![user]);
+    assert_matches(f.run(&["--no-user", "lib.rs"]), vec![]);
 }
 
 #[test]
 fn home_as_root_is_still_user_scope() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
+    f.home = f.root.clone();
     let user = f.rule(&f.root, "user.md", "Always");
-    let run = |args: &[&str]| {
-        f.command()
-            .env("HOME", &f.root)
-            .env("USERPROFILE", &f.root)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    assert_matches(run(&["lib.rs"]), vec![user]);
+    assert_matches(f.run(&["lib.rs"]), vec![user]);
     // Started in the home directory itself, --no-user drops its rules too.
-    assert_matches(run(&["--no-user", "lib.rs"]), vec![]);
+    assert_matches(f.run(&["--no-user", "lib.rs"]), vec![]);
 }
 
 #[test]
@@ -579,59 +566,43 @@ fn rules_reached_through_several_links_are_listed_once() {
 #[cfg(unix)]
 #[test]
 fn unusable_home_is_a_warning_not_a_failure() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let rule = f.rule(&f.root, "rule.md", "Always");
-    let home = f.base.join("dangling-home");
-    std::os::unix::fs::symlink(f.base.join("missing"), &home).unwrap();
-    let run = |args: &[&str]| {
-        f.command()
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let output = run(&["x.rs"]);
+    f.home = f.base.join("dangling-home");
+    std::os::unix::fs::symlink(f.base.join("missing"), &f.home).unwrap();
+    let output = f.run(&["x.rs"]);
     assert_warning(&output, "dangling-home");
     assert_matches(output, vec![rule.clone()]);
-    assert_matches(run(&["--no-user", "x.rs"]), vec![rule]);
+    assert_matches(f.run(&["--no-user", "x.rs"]), vec![rule]);
 }
 
 #[test]
 fn user_path_rules_are_relative_to_home() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     // Make the user's home an ancestor of the project.
-    let home = f.base.clone();
+    f.home = f.base.clone();
     let any_rust = f.rule(
-        &home,
+        &f.home,
         "any-rust.md",
         "---\ntrigger: auto\npaths: [\"**/*.rs\"]\n---\n",
     );
     let project_src = f.rule(
-        &home,
+        &f.home,
         "project-src.md",
         "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
     );
     // Relative to the home directory, not to the discovery root.
     f.rule(
-        &home,
+        &f.home,
         "src.md",
         "---\ntrigger: auto\npaths: [\"src/**\"]\n---\n",
     );
-    let run = |args: &[&str]| {
-        f.command()
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .args(args)
-            .output()
-            .unwrap()
-    };
     let expected = vec![any_rust.clone(), project_src];
-    assert_matches(run(&["src/main.rs"]), expected.clone());
+    assert_matches(f.run(&["src/main.rs"]), expected.clone());
     // The discovery root does not move them.
     fs::create_dir_all(f.root.join("src")).unwrap();
-    assert_matches(run(&["--root", "src", "src/main.rs"]), expected);
-    assert_matches(run(&["lib.rs"]), vec![any_rust]);
+    assert_matches(f.run(&["--root", "src", "src/main.rs"]), expected);
+    assert_matches(f.run(&["lib.rs"]), vec![any_rust]);
 }
 
 #[test]
@@ -706,10 +677,10 @@ fn anchored_user_patterns_warn() {
 
 #[test]
 fn user_specificity_is_measured_from_the_root() {
-    let f = Fixture::new();
-    let home = f.base.clone();
+    let mut f = Fixture::new();
+    f.home = f.base.clone();
     let user = f.rule(
-        &home,
+        &f.home,
         "user.md",
         "---\ntrigger: auto\npaths: [\"project/src/**\"]\n---\n",
     );
@@ -724,13 +695,5 @@ fn user_specificity_is_measured_from_the_root() {
         "---\ntrigger: auto\npaths: [\"src/api/**\"]\n---\n",
     );
     // `project/src/**` in ~ covers what `src/**` would cover at the root.
-    assert_ordered(
-        f.command()
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .arg("src/api/a.rs")
-            .output()
-            .unwrap(),
-        &[rust, user, api],
-    );
+    assert_ordered(f.run(&["src/api/a.rs"]), &[rust, user, api]);
 }
