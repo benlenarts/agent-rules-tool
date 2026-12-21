@@ -70,7 +70,7 @@ List the absolute paths of rules applicable to one or more files or directories:
 agent-rules-tool match .
 agent-rules-tool match src/main.rs src/lib.rs
 agent-rules-tool match --no-global src/main.rs
-agent-rules-tool match --root /path/to/project .
+agent-rules-tool match --root /path/to/project /path/to/project
 ```
 
 * `--root`: discovery root (defaults to the current working directory).
@@ -93,6 +93,16 @@ keywords are not evaluated.
 Results are sorted and deduplicated, one absolute rule path per line on
 stdout. No matches is successful with empty stdout. Invalid rules or
 patterns fail with a diagnostic on stderr and no partial results.
+
+#### Agent integration
+
+Add this instruction to your `AGENTS.md`:
+
+```markdown
+Before working with any file, run `agent-rules-tool match`
+with the relevant file paths. Read and apply the returned
+rule files whose contents are not already in your context.
+```
 
 ### Migrate
 
